@@ -254,6 +254,7 @@ impl Shell {
     fn choose_program(
         field: Entity<InputState>,
         title: &'static str,
+        is_current: fn(&Self, &Entity<InputState>) -> bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -266,7 +267,7 @@ impl Shell {
         cx.spawn_in(window, async move |weak, cx| {
             let picked = picked.await;
             let _ = weak.update_in(cx, |shell, window, cx| {
-                if shell.overlay != Some(Overlay::Preferences) {
+                if !is_current(shell, &field) {
                     return;
                 }
                 match picked {
@@ -287,12 +288,13 @@ impl Shell {
 
     /// A labelled path field with Desktop's Choose… beside it.
     #[allow(clippy::too_many_arguments)]
-    fn program_field(
+    pub(super) fn program_field(
         id: &'static str,
         label: &'static str,
         name: &'static str,
         title: &'static str,
         field: &Entity<InputState>,
+        is_current: fn(&Self, &Entity<InputState>) -> bool,
         colors: Palette,
         cx: &Context<Self>,
     ) -> gpui::Div {
@@ -314,7 +316,7 @@ impl Shell {
                         true,
                         colors,
                         cx.listener(move |_, _, window, cx| {
-                            Self::choose_program(target.clone(), title, window, cx)
+                            Self::choose_program(target.clone(), title, is_current, window, cx)
                         }),
                     )
                     .flex_none(),
@@ -391,6 +393,7 @@ impl Shell {
                             "Choose a shell"
                         },
                         &fields.path,
+                        |shell, _| shell.overlay == Some(Overlay::Preferences),
                         colors,
                         cx,
                     ))
@@ -467,6 +470,7 @@ impl Shell {
                             "GitHub Copilot app location",
                             "Choose GitHub Copilot",
                             &self.copilot_settings.app_executable,
+                            |shell, _| shell.overlay == Some(Overlay::Preferences),
                             colors,
                             cx,
                         ))

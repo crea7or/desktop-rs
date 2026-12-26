@@ -1,5 +1,6 @@
 use desktop_core::{
-    CancelToken, CommandOutput, CommandSpec, InputGate, ProcessError, ProcessExecutor,
+    CancelToken, CommandOutput, CommandSpec, InputGate, LocalToolInvocation, LocalToolOutput,
+    ProcessError, ProcessExecutor,
 };
 use std::{
     env,
@@ -16,6 +17,94 @@ use std::{
 };
 
 pub struct NativeProcess;
+
+pub fn run_local_tool(
+    invocation: LocalToolInvocation,
+    show_output: bool,
+    cancel: &CancelToken,
+) -> Result<LocalToolOutput, String> {
+    const OUTPUT_LIMIT: usize = 256 * 1024;
+    let program = resolve_local_program(&invocation.program)
+        .ok_or_else(|| format!("Executable not found: {}", invocation.program.display()))?;
+    let directory = invocation
+        .directory
+        .map(Ok)
+        .unwrap_or_else(env::current_dir)
+        .map_err(|error| format!("Could not open the command's working directory: {error}"))?;
+    let limit = if show_output { OUTPUT_LIMIT + 1 } else { 0 };
+    let spec = CommandSpec {
+        program,
+        directory,
+        arguments: invocation.arguments.into_iter().map(Into::into).collect(),
+        stdin: None,
+        environment: Vec::new(),
+        strip_environment_prefix: "GIT_",
+        timeout: Duration::MAX,
+        output_limit: 0,
+        diagnostic_limit: limit,
+        nul_output: false,
+    };
+    let mut stdout = Vec::new();
+    let output = NativeProcess
+        .run_streaming(&spec, cancel, &mut |chunk| {
+            let remaining = limit.saturating_sub(stdout.len());
+            stdout.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+            true
+        })
+        .map_err(|error| match error {
+            ProcessError::Cancelled => "Command cancelled.".into(),
+            ProcessError::Spawn(error) => format!("Could not launch the command: {error}"),
+            ProcessError::Io(error) => format!("Could not read command output: {error}"),
+            ProcessError::Timeout => "The command timed out.".into(),
+            ProcessError::OutputLimit => "The command produced too much output.".into(),
+        })?;
+    let truncated = stdout.len() > OUTPUT_LIMIT || output.stderr.len() > OUTPUT_LIMIT;
+    let mut stderr = output.stderr;
+    stdout.truncate(OUTPUT_LIMIT);
+    stderr.truncate(OUTPUT_LIMIT);
+    let mut text = String::from_utf8_lossy(&stdout).into_owned();
+    if !stderr.is_empty() {
+        if !text.is_empty() {
+            if !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push('\n');
+        }
+        text.push_str("Standard error\n");
+        text.push_str(&String::from_utf8_lossy(&stderr));
+    }
+    if truncated {
+        text.push_str("\n\n[Output truncated.]");
+    }
+    Ok(LocalToolOutput {
+        status: output.status,
+        text,
+    })
+}
+
+pub(crate) fn resolve_local_program(program: &Path) -> Option<PathBuf> {
+    if program.is_absolute() {
+        return program.is_file().then(|| program.to_owned());
+    }
+    if program.file_name()? != program.as_os_str() {
+        return None;
+    }
+    let search = env::var_os("PATH")?;
+    for directory in env::split_paths(&search).filter(|directory| directory.is_absolute()) {
+        let candidate = directory.join(program);
+        if cfg!(windows) && program.extension().is_none() {
+            for extension in ["exe", "com", "cmd", "bat"] {
+                let candidate = candidate.with_extension(extension);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        } else if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
 
 impl ProcessExecutor for NativeProcess {
     fn run(&self, spec: &CommandSpec, cancel: &CancelToken) -> Result<CommandOutput, ProcessError> {

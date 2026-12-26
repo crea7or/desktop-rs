@@ -72,6 +72,169 @@ pub trait AssistedProposalSource: Send + Sync {
     ) -> Result<Vec<u8>, String> {
         Err("Multi-file conflict suggestions are unavailable.".into())
     }
+
+    fn run_command(&self, _prompt: &str, _cancel: &crate::CancelToken) -> Result<String, String> {
+        Err("Custom commands are unavailable for this connection.".into())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AiCli {
+    #[default]
+    Codex,
+    Claude,
+    Custom,
+}
+
+impl AiCli {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Codex => "Codex CLI",
+            Self::Claude => "Claude Code",
+            Self::Custom => "Custom executable",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiConnection {
+    pub name: String,
+    pub cli: AiCli,
+    pub executable: PathBuf,
+}
+
+pub type ConnectAiCli = std::sync::Arc<
+    dyn Fn(&AiConnection) -> std::sync::Arc<dyn AssistedProposalSource> + Send + Sync,
+>;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiCommand {
+    pub name: String,
+    #[serde(flatten)]
+    pub target: CommandTarget,
+    #[serde(default = "default_show_output")]
+    pub show_output: bool,
+}
+
+fn default_show_output() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum CommandTarget {
+    Local {
+        program: PathBuf,
+        arguments: Vec<String>,
+        #[serde(default)]
+        interactive_terminal: bool,
+    },
+    Ai {
+        connection: String,
+        prompt: String,
+    },
+}
+
+impl CommandTarget {
+    pub fn uses_selected_path(&self) -> bool {
+        let uses_it = |value: &str| value.contains("{{selected_path}}");
+        match self {
+            Self::Ai { prompt, .. } => uses_it(prompt),
+            Self::Local { arguments, .. } => arguments.iter().any(|argument| uses_it(argument)),
+        }
+    }
+}
+
+pub fn expand_command_template(
+    template: &str,
+    repository: Option<&std::path::Path>,
+    selected: Option<&str>,
+) -> Result<String, &'static str> {
+    const REPO: &str = "{{repo_path}}";
+    const FILE: &str = "{{selected_path}}";
+    let mut result = String::new();
+    let mut remaining = template;
+    while let Some(start) = remaining.find("{{") {
+        result.push_str(&remaining[..start]);
+        remaining = &remaining[start..];
+        if let Some(rest) = remaining.strip_prefix(REPO) {
+            let path = repository.ok_or("Open a repository to run this command.")?;
+            result.push_str(&path.to_string_lossy());
+            remaining = rest;
+        } else if let Some(rest) = remaining.strip_prefix(FILE) {
+            result.push_str(selected.ok_or("Select exactly one file to run this command.")?);
+            remaining = rest;
+        } else {
+            result.push_str("{{");
+            remaining = &remaining[2..];
+        }
+    }
+    result.push_str(remaining);
+    Ok(result)
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AiCommands {
+    pub connections: Vec<AiConnection>,
+    pub commands: Vec<AiCommand>,
+    pub assisted_connection: Option<String>,
+}
+
+impl AiCommands {
+    pub fn connection(&self, name: &str) -> Option<&AiConnection> {
+        self.connections
+            .iter()
+            .find(|connection| connection.name == name)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn command_paths_expand_only_when_explicitly_requested() {
+    let repository = std::path::Path::new("work trees/example");
+    let prompt = "Explain {{selected_path}}";
+    assert_eq!(
+        expand_command_template(prompt, Some(repository), Some("docs/{{repo_path}}.md")).unwrap(),
+        "Explain docs/{{repo_path}}.md"
+    );
+    assert!(expand_command_template(prompt, Some(repository), None).is_err());
+    let prompt = "Check {{repo_path}} and {{selected_path}}";
+    assert!(expand_command_template(prompt, None, Some("src/lib.rs")).is_err());
+    assert_eq!(
+        expand_command_template(prompt, Some(repository), Some("src/lib.rs")).unwrap(),
+        "Check work trees/example and src/lib.rs"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn saved_ai_commands_keep_their_target_and_output_setting() {
+    let command: AiCommand =
+        serde_json::from_str(r#"{"name":"Explain","connection":"Claude","prompt":"Explain"}"#)
+            .unwrap();
+    assert!(command.show_output);
+    assert!(matches!(command.target, CommandTarget::Ai { .. }));
+    let command = AiCommand {
+        name: "Inspect".into(),
+        target: CommandTarget::Local {
+            program: PathBuf::from("git"),
+            arguments: vec!["show".into(), "path with spaces".into(), String::new()],
+            interactive_terminal: true,
+        },
+        show_output: false,
+    };
+    let json = serde_json::to_string(&command).unwrap();
+    assert_eq!(serde_json::from_str::<AiCommand>(&json).unwrap(), command);
+    let legacy: AiCommand =
+        serde_json::from_str(r#"{"name":"Git","program":"git","arguments":["status"]}"#).unwrap();
+    assert!(matches!(
+        legacy.target,
+        CommandTarget::Local {
+            interactive_terminal: false,
+            ..
+        }
+    ));
 }
 
 pub struct CopilotQuota {

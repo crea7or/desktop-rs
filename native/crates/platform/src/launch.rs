@@ -170,6 +170,90 @@ pub fn launch_terminal(tool: Option<&ExternalTool>, worktree: &Path) -> io::Resu
     Ok(())
 }
 
+#[cfg(windows)]
+pub fn launch_local_terminal(invocation: desktop_core::LocalToolInvocation) -> Result<(), String> {
+    use std::{env, os::windows::process::CommandExt as _};
+    use windows_sys::Win32::System::Threading::CREATE_NEW_CONSOLE;
+
+    let program = crate::process::resolve_local_program(&invocation.program)
+        .ok_or_else(|| format!("Executable not found: {}", invocation.program.display()))?;
+    let executable =
+        env::current_exe().map_err(|error| format!("Could not locate Desktop Native: {error}"))?;
+    let mut command = Command::new(executable);
+    command
+        .arg("--interactive-command")
+        .arg(program)
+        .args(invocation.arguments)
+        .creation_flags(CREATE_NEW_CONSOLE);
+    if let Some(directory) = invocation.directory {
+        command.current_dir(directory);
+    }
+    for (key, _) in env::vars_os() {
+        if key
+            .to_string_lossy()
+            .to_ascii_uppercase()
+            .starts_with("GIT_")
+        {
+            command.env_remove(key);
+        }
+    }
+    let child = command
+        .spawn()
+        .map_err(|error| format!("Could not open the interactive terminal: {error}"))?;
+    detach_and_reap(child);
+    Ok(())
+}
+
+#[cfg(windows)]
+pub fn run_terminal_child(
+    program: OsString,
+    arguments: impl Iterator<Item = OsString>,
+) -> io::Result<()> {
+    use std::{fs::OpenOptions, io::Write as _};
+    use windows_sys::Win32::System::Console::{
+        AllocConsole, CTRL_BREAK_EVENT, CTRL_C_EVENT, GetConsoleCP, SetConsoleCtrlHandler,
+        SetConsoleTitleW,
+    };
+
+    unsafe extern "system" fn keep_console_open(event: u32) -> i32 {
+        // The tool still receives Ctrl+C normally. Closing the terminal closes this process.
+        i32::from(matches!(event, CTRL_C_EVENT | CTRL_BREAK_EVENT))
+    }
+
+    // The release build is a GUI executable and may begin without an attached console.
+    if unsafe { GetConsoleCP() == 0 && AllocConsole() == 0 } {
+        return Err(io::Error::last_os_error());
+    }
+    let title: Vec<_> = "Desktop Native Command".encode_utf16().chain([0]).collect();
+    unsafe {
+        SetConsoleTitleW(title.as_ptr());
+        SetConsoleCtrlHandler(Some(keep_console_open), 1);
+    }
+    let input = OpenOptions::new().read(true).open("CONIN$")?;
+    let mut output = OpenOptions::new().write(true).open("CONOUT$")?;
+    let result = Command::new(program)
+        .args(arguments)
+        .stdin(Stdio::from(input))
+        .stdout(Stdio::from(output.try_clone()?))
+        .stderr(Stdio::from(output.try_clone()?))
+        .status();
+    match result {
+        Ok(status) => writeln!(
+            output,
+            "\nCommand finished with {status}. Close this terminal when done."
+        )?,
+        Err(error) => writeln!(
+            output,
+            "\nCould not launch the command: {error}\nClose this terminal when done."
+        )?,
+    }
+    output.flush()?;
+    loop {
+        // Keeping the console attached leaves the whole output available for review.
+        std::thread::park();
+    }
+}
+
 fn launch(command: &mut Command) -> io::Result<()> {
     let child = command
         .stdin(Stdio::null())

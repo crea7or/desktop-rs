@@ -27,6 +27,8 @@ pub(super) struct DialogState {
     pub(super) assisted_consent: Option<super::assisted::AssistedConsent>,
     pub(super) copilot_suggestion: Option<super::suggestions::SuggestionPanel>,
     pub(super) assisted_cancel: Option<CancelToken>,
+    pub(super) ai_editor: Option<super::ai_commands::AiEditor>,
+    pub(super) ai_command: Option<super::ai_commands::AiCommandPanel>,
     pub(super) stash_listing: Option<super::local::StashListing>,
     pub(super) remote_inventory: Option<Result<desktop_core::RemoteInventory, String>>,
     pub(super) pending_tags: Option<(String, Result<Vec<desktop_core::PendingTag>, String>)>,

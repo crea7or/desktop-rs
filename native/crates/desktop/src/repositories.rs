@@ -1100,11 +1100,30 @@ impl LocalWrites for GitRepositories {
                 .map(|id| self.ownership.group(id))
                 .collect::<Result<Vec<_>, _>>()?;
             let mut writers = Vec::with_capacity(groups.len());
+            // Applying a reviewed suggestion can overlap a read restarted when its
+            // dialog closes. Let that read finish, then revalidate under the write lease.
+            let reviewing_write =
+                assisted || matches!(&request.action, LocalAction::ApplyConflictSuggestions(_));
+            let deadline =
+                reviewing_write.then(|| std::time::Instant::now() + Duration::from_secs(5));
             for group in &groups {
-                match group.try_write() {
-                    Ok(writer) => writers.push(writer),
-                    Err(TryLockError::WouldBlock) => return Ok(LocalOutcome::Refused("The repository or a submodule is busy. Wait for the current operation and try again.".into())),
-                    Err(TryLockError::Poisoned(_)) => return Err(Error::Unavailable),
+                loop {
+                    if cancel.is_cancelled() {
+                        return Err(Error::Cancelled);
+                    }
+                    match group.try_write() {
+                        Ok(writer) => {
+                            writers.push(writer);
+                            break;
+                        }
+                        Err(TryLockError::WouldBlock)
+                            if deadline.is_some_and(|deadline| std::time::Instant::now() < deadline) =>
+                        {
+                            thread::sleep(Duration::from_millis(20));
+                        }
+                        Err(TryLockError::WouldBlock) => return Ok(LocalOutcome::Refused("The repository or a submodule is busy. Wait for the current operation and try again.".into())),
+                        Err(TryLockError::Poisoned(_)) => return Err(Error::Unavailable),
+                    }
                 }
             }
             let current = self.known_worktree(registration, cancel)?;

@@ -44,7 +44,7 @@ impl Shell {
     }
 
     pub(super) fn open_assisted_consent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(source) = self.services.assisted.clone() else {
+        let Some(source) = self.assisted_source().cloned() else {
             return;
         };
         if self.activity().busy()
@@ -182,7 +182,7 @@ impl Shell {
                     AssistedPlanDecision::Uncertain(message) => (
                         ReviewableAssistedPlan::single_commit(input.snapshot_id.clone(), input.units.iter().map(|unit| unit.id.clone()).collect(), message)
                             .map_err(|error| error.to_string())?,
-                        "\nCopilot could not separate the changes reliably. Review one commit covering the selection.",
+                        "\nThe provider could not separate the changes reliably. Review one commit covering the selection.",
                     ),
                 };
                 let paths = selection.iter().map(|path| path.change.clone()).collect::<Vec<_>>();

@@ -393,10 +393,16 @@ impl Shell {
                         crate::controls::text_input(&fields.account, colors)
                             .aria_label("Copilot account or custom provider name"),
                     )
-                    .child(
-                        crate::controls::text_input(&fields.runtime, colors)
-                            .aria_label("Copilot runtime path"),
-                    )
+                    .child(Self::program_field(
+                        "choose-copilot-runtime",
+                        "Copilot runtime path",
+                        "Copilot runtime path",
+                        "Choose a Copilot runtime",
+                        &fields.runtime,
+                        |shell, _| shell.overlay == Some(Overlay::Preferences),
+                        colors,
+                        cx,
+                    ))
                     .child(
                         crate::controls::text_input(&fields.model, colors)
                             .aria_label("Copilot model ID"),

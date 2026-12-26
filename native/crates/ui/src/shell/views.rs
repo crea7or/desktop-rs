@@ -34,7 +34,7 @@ impl Shell {
         // Menus get menu semantics and arrow-key navigation.
         let is_menu = matches!(
             overlay,
-            Overlay::RowMenu | Overlay::Menu | Overlay::SyncActions
+            Overlay::RowMenu | Overlay::Menu | Overlay::SyncActions | Overlay::AiCommands
         );
         let viewport = window.viewport_size();
         let toolbar_bottom = toolbar_bottom();
@@ -58,6 +58,7 @@ impl Shell {
             // Desktop lists pull requests in the same foldout, under its second tab.
             Overlay::PullRequests => Some((px(branch_left), toolbar_bottom, px(480.))),
             Overlay::SyncActions => Some((px(sync_left), toolbar_bottom, px(210.))),
+            Overlay::AiCommands => Some((self.commands_left.get(), toolbar_bottom, px(280.))),
             // Desktop's filter options popover, under the button left of the changes filter.
             Overlay::ChangeListOptions => Some((
                 px(8.),
@@ -136,6 +137,9 @@ impl Shell {
                 Overlay::Stashes => "Stashes",
                 Overlay::StashFiles => "Stashed changes",
                 Overlay::SyncActions => "Remote actions",
+                Overlay::AiCommands => "Commands",
+                Overlay::EditAiCommands => "Edit commands",
+                Overlay::AiCommandResult => "Command response",
                 Overlay::Remotes => "Repository settings",
                 Overlay::PendingTags => "Pending remote tags",
                 Overlay::RemoteEditor => "Edit repository remote",
@@ -243,6 +247,9 @@ impl Shell {
             Overlay::Stashes => self.stash_list_view(colors, cx),
             Overlay::StashFiles => self.stash_files_view(colors, cx),
             Overlay::SyncActions => self.sync_actions(colors, cx),
+            Overlay::AiCommands => self.commands_menu(colors, cx),
+            Overlay::EditAiCommands => self.commands_editor(colors, cx),
+            Overlay::AiCommandResult => self.ai_command_result(colors, cx),
             Overlay::ChangeListOptions => self.change_list_options(colors, cx),
             Overlay::Worktrees => self.worktree_list_view(colors, cx),
             Overlay::CreateWorktree => self.create_worktree_view(colors),
@@ -272,7 +279,7 @@ impl Shell {
         let dismiss_only = primary.is_none() || primary_free(overlay);
         let width = match overlay {
             Overlay::PullRequests => 680.,
-            Overlay::Preferences | Overlay::Remotes => 600.,
+            Overlay::Preferences | Overlay::Remotes | Overlay::EditAiCommands => 600.,
             _ => 520.,
         };
         let description = match overlay {
@@ -532,6 +539,7 @@ impl Shell {
                 | Overlay::Branches
                 | Overlay::PullRequests
                 | Overlay::SyncActions
+                | Overlay::AiCommands
         );
         // Desktop zooms a dialog in from three quarters of its size. Here it rises into place
         // on the same curve while it fades in.
@@ -763,6 +771,11 @@ impl Shell {
                 self.dialog.assisted_cancel.is_none(),
                 |this, window, cx| this.request_assisted_proposal(window, cx),
             ),
+            Overlay::AiCommandResult if self.ai_command_ready() => {
+                action("run-ai-command", "Run command", true, |this, window, cx| {
+                    this.run_ai_command(window, cx)
+                })
+            }
             Overlay::Credentials => action(
                 "credential-session",
                 "Sign in",
@@ -3121,7 +3134,8 @@ impl Render for Shell {
                     )
                     .when(self.inspection().is_some(), |toolbar| {
                         toolbar.child(self.sync_controls(!has_overlay, colors, cx))
-                    }),
+                    })
+                    .child(self.commands_toolbar(colors, cx)),
             )
             .children(self.check_notice_view(colors, cx))
             .children(self.push_recovery_view(colors, cx))
@@ -3162,6 +3176,21 @@ impl Render for Shell {
                     });
                     let banner =
                         crate::controls::app_banner("notice", kind, notice, colors, dismiss)
+                            .when_some(self.hidden_command_cancel.as_ref(), |row, token| {
+                                row.child(button(
+                                    "cancel-hidden-command",
+                                    "Cancel command",
+                                    !token.is_cancelled(),
+                                    colors,
+                                    cx.listener(|shell, _, _, cx| {
+                                        if let Some(token) = &shell.hidden_command_cancel {
+                                            token.cancel();
+                                            shell.notice = Some("Cancelling command…".into());
+                                            cx.notify();
+                                        }
+                                    }),
+                                ))
+                            })
                             .when_some(self.assisted_apply_cancel.as_ref(), |row, token| {
                                 row.child(button(
                                     "cancel-assisted-apply",

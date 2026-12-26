@@ -21,6 +21,7 @@ use std::{
 mod tests;
 
 mod activity;
+mod ai_commands;
 mod app_menu;
 mod assisted;
 mod check_notifications;
@@ -148,6 +149,9 @@ enum Overlay {
     Stashes,
     StashFiles,
     SyncActions,
+    AiCommands,
+    EditAiCommands,
+    AiCommandResult,
     Remotes,
     PendingTags,
     RemoteEditor,
@@ -172,6 +176,7 @@ impl Overlay {
                 | Self::Branches
                 | Self::PullRequests
                 | Self::SyncActions
+                | Self::AiCommands
                 | Self::ChangeListOptions
                 | Self::RowMenu
         )
@@ -212,6 +217,10 @@ pub struct ShellServices {
     pub github_check_poll_interval: Option<std::time::Duration>,
     pub github_toast: Option<GitHubToast>,
     pub assisted: Option<Arc<dyn desktop_core::AssistedProposalSource>>,
+    pub assisted_override: bool,
+    pub connect_ai_cli: Option<desktop_core::ConnectAiCli>,
+    pub run_local_tool: Option<desktop_core::RunLocalTool>,
+    pub launch_local_terminal: Option<desktop_core::LaunchLocalTerminal>,
     pub managed_copilot: Option<Arc<dyn desktop_core::ManagedCopilot>>,
     pub save: Arc<dyn Fn(Preferences) -> Result<()> + Send + Sync>,
     pub capabilities: Capabilities,
@@ -272,6 +281,9 @@ impl CommitDraft {
 pub struct Shell {
     services: ShellServices,
     settings: Preferences,
+    direct_assisted: Option<Arc<dyn desktop_core::AssistedProposalSource>>,
+    commands_left: std::rc::Rc<std::cell::Cell<Pixels>>,
+    hidden_command_cancel: Option<CancelToken>,
     /// The platform's spell checker, once its dictionaries are read.
     spelling: Option<std::rc::Rc<dyn gpui_component::input::SpellChecker>>,
     session: Session,
@@ -552,6 +564,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Self {
         let root_focus = cx.focus_handle();
+        let direct_assisted = ai_commands::assisted_connection(&settings, &services);
         window.focus(&root_focus, cx);
         // Desktop's --font-size. Rem-based text and spacing scale with it.
         window.set_rem_size(px(crate::typography::BODY));
@@ -681,6 +694,9 @@ impl Shell {
             commit_publication: None,
             transfer_watch: None,
             copilot_settings: copilot_settings::CopilotSettings::new(window, cx),
+            direct_assisted,
+            commands_left: Default::default(),
+            hidden_command_cancel: None,
             integrations: integrations::Integrations::new(window, cx),
             recent_pull_context: None,
             auto_conflict_attempts: HashMap::new(),
@@ -1497,6 +1513,9 @@ impl Shell {
 
     fn finish(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.quitting = true;
+        if let Some(cancel) = &self.hidden_command_cancel {
+            cancel.cancel();
+        }
         self.stop_background_fetch();
         if let WindowBounds::Windowed(bounds) = window.window_bounds() {
             self.settings.window = Some(rect(bounds));

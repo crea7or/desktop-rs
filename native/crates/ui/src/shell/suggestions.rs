@@ -93,10 +93,13 @@ struct ConflictEntry {
 
 impl Shell {
     pub(super) fn copilot_suggestions_available(&self) -> bool {
-        self.copilot_conflict_account().is_some()
+        self.assisted_source()
+            .is_some_and(|source| source.sends_content())
     }
 
     pub(super) fn copilot_conflict_account(&self) -> Option<&str> {
+        // The saved automatic-send consent belongs to the configured Copilot account.
+        self.direct_assisted.is_none().then_some(())?;
         self.services
             .assisted
             .as_ref()
@@ -234,6 +237,7 @@ impl Shell {
                 "Review conflict suggestion"
             }
             Some(SuggestionPanel::Conflicts(_)) => "Review conflict suggestions",
+            _ if self.direct_assisted.is_some() => "Request AI suggestion",
             _ => "Request Copilot suggestion",
         }
     }
@@ -242,7 +246,7 @@ impl Shell {
         let panel = div().flex().flex_col().gap_2();
         match &self.dialog.copilot_suggestion {
             Some(SuggestionPanel::Consent(request)) => {
-                let Some(source) = &self.services.assisted else {
+                let Some(source) = self.assisted_source() else {
                     return panel.into_any_element();
                 };
                 let scope = match &request.kind {
@@ -344,7 +348,7 @@ impl Shell {
         if self.activity().busy() || self.overlay != Some(Overlay::CopilotSuggestion) {
             return;
         }
-        let Some(source) = self.services.assisted.clone() else {
+        let Some(source) = self.assisted_source().cloned() else {
             return;
         };
         let access = &self.services.repositories;

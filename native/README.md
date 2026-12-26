@@ -68,6 +68,20 @@ Use **GitHub tutorial…** from the menu or the empty repository view to create 
 
 ## Assisted commit proposals
 
+Use **Commands → Edit commands → Add connection** to connect an installed Codex CLI or Claude Code executable. Enter its absolute path or select it with **Choose…**, then sign in through the CLI once with `codex login` or `claude auth login`. Desktop Native reuses the CLI's saved login. Add as many named connections as you need. Choose **Use for Git suggestions** on a connection to use it for commit proposals, commit messages, and conflict suggestions. Review and apply suggestions through the usual Git dialogs.
+
+Codex runs use the CLI's automatic credential lookup, which checks the OS credential store before falling back to the CLI's login file.
+
+Use **Add command → AI prompt** to name a prompt and choose its connection. Run it from **Commands** and review the expanded text before sending it. Use `{{repo_path}}` for the current worktree's path and `{{selected_path}}` for one selected file's repository-relative path. These substitutions send path text. The built-in CLI connections run the prompt outside the worktree with command execution tools disabled.
+
+Use **Add command → Local executable** to run a local tool. Select the executable with **Choose…**, or enter its path or name on `PATH`. Enter one argument per line. Spaces and quotes on a line are part of that argument. Empty lines within the argument list pass empty arguments. Path substitutions also work in arguments. Local commands run in the current worktree when a repository is open and otherwise use Desktop Native's working directory. For a script, you can select its interpreter and put the script path and its arguments on separate lines.
+
+Enable **Show output** to keep the command result open until you close it. For local tools, the result includes the exit status and up to 256 KiB each of standard output and error. Captured text can be copied. Turn off **Show output** to run without a result window.
+
+For keyboard input, enable **Run in interactive terminal** on a saved local executable. Windows opens a separate terminal for the command. It displays the exit status and stays open until you close it.
+
+**Custom executable** connections send the prompt as UTF-8 on standard input and receive UTF-8 on standard output. For Git suggestions, `DESKTOP_NATIVE_RESPONSE_SCHEMA` points to a JSON Schema file, and standard output must be the JSON object that matches it. The executable is user-selected and runs under the current Windows user.
+
 On Windows, open **Options → Copilot** to save a GitHub.com account or a named OpenAI-compatible HTTPS endpoint. Enter the runtime executable, choose an optional GitHub model or a required custom model, and supply the provider token. The native profile saves each provider's settings and Windows Credential Manager stores its credential. Select a saved entry to use it for later requests. Use **Refresh Copilot quota** for the selected GitHub account. **Open repository in Copilot app** hands the active worktree to an installed app. **App location** in **Options → Integrations** overrides discovery and is separate from the SDK runtime path.
 
 For an explicit startup override, launch the profile owner with `--copilot-cli <absolute executable>` and `--copilot-account <GitHub.com login>`. Supply a Copilot-capable credential in the process environment as `DESKTOP_NATIVE_COPILOT_TOKEN`. The app pins Rust SDK 2.0.16 and expects the compatible Copilot 1.0.129 runtime distribution. Configure the executable from that distribution with its companion assets in place. The preview package does not provision the runtime. [Rust SDK](https://docs.rs/crate/copilot-sdk/2.0.16) · [Local runtime setup](https://docs.github.com/en/copilot/how-tos/copilot-sdk/setup/local-cli)

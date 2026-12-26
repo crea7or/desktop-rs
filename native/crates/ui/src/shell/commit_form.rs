@@ -541,8 +541,7 @@ impl Shell {
             summary_hint: matches!(self.settings.value(Key::CommitLength), Value::Toggle(true)),
             github: self.services.github.is_some(),
             assisted: self
-                .services
-                .assisted
+                .assisted_source()
                 .is_some()
                 .then(|| self.assisted_available(cx)),
             suggestions: self

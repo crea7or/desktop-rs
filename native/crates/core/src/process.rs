@@ -1,6 +1,26 @@
 use crate::CancelToken;
 use std::{ffi::OsString, io, path::PathBuf, process::ExitStatus, time::Duration};
 
+pub struct LocalToolInvocation {
+    pub program: PathBuf,
+    pub arguments: Vec<String>,
+    pub directory: Option<PathBuf>,
+}
+
+pub struct LocalToolOutput {
+    pub status: ExitStatus,
+    pub text: String,
+}
+
+pub type RunLocalTool = std::sync::Arc<
+    dyn Fn(LocalToolInvocation, bool, &CancelToken) -> Result<LocalToolOutput, String>
+        + Send
+        + Sync,
+>;
+
+pub type LaunchLocalTerminal =
+    std::sync::Arc<dyn Fn(LocalToolInvocation) -> Result<(), String> + Send + Sync>;
+
 pub struct CommandSpec {
     pub program: PathBuf,
     pub directory: PathBuf,

@@ -518,6 +518,7 @@ pub struct Preferences {
     pub copilot_accounts: Vec<crate::CopilotConfiguration>,
     pub active_copilot_account: Option<String>,
     pub copilot_app_executable: Option<std::path::PathBuf>,
+    pub ai_commands: crate::AiCommands,
     /// The repository selected last, reopened at the next start as Desktop does.
     pub last_repository: Option<crate::RepositoryId>,
 }
@@ -539,6 +540,7 @@ impl Default for Preferences {
             copilot_accounts: Vec::new(),
             active_copilot_account: None,
             copilot_app_executable: None,
+            ai_commands: crate::AiCommands::default(),
             last_repository: None,
         }
     }

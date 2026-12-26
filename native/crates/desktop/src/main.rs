@@ -1,5 +1,6 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod ai_cli;
 #[cfg(feature = "assisted-fixture")]
 mod assisted_fixture;
 mod copilot;
@@ -581,6 +582,21 @@ fn run() -> Result<()> {
         github_check_poll_interval,
         github_toast,
         assisted,
+        assisted_override: options.copilot_cli.is_some(),
+        connect_ai_cli: (!options.exercise_simulated).then(|| {
+            Arc::new(|connection: &desktop_core::AiConnection| {
+                Arc::new(ai_cli::AiCliSource(connection.clone()))
+                    as Arc<dyn desktop_core::AssistedProposalSource>
+            }) as desktop_core::ConnectAiCli
+        }),
+        run_local_tool: (!options.exercise_simulated)
+            .then(|| Arc::new(desktop_platform::run_local_tool) as desktop_core::RunLocalTool),
+        #[cfg(windows)]
+        launch_local_terminal: (!options.exercise_simulated).then(|| {
+            Arc::new(desktop_platform::launch_local_terminal) as desktop_core::LaunchLocalTerminal
+        }),
+        #[cfg(not(windows))]
+        launch_local_terminal: None,
         managed_copilot,
         save: Arc::new(move |preferences| {
             let result = store
@@ -726,7 +742,19 @@ fn main() {
     #[cfg(windows)]
     {
         let mut args = std::env::args_os().skip(1);
-        if args.next().as_deref() == Some(std::ffi::OsStr::new("--git-credential-helper")) {
+        let action = args.next();
+        if action.as_deref() == Some(std::ffi::OsStr::new("--interactive-command")) {
+            if let Some(program) = args.next()
+                && let Err(error) = desktop_platform::run_terminal_child(program, args)
+            {
+                desktop_platform::report_startup_error(
+                    Path::new("Desktop Native"),
+                    &error.to_string(),
+                );
+            }
+            return;
+        }
+        if action.as_deref() == Some(std::ffi::OsStr::new("--git-credential-helper")) {
             let action = args.next();
             let result = action
                 .as_deref()
