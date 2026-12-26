@@ -13,6 +13,10 @@ const TOOLBAR_ICON_ONLY: f32 = 36.;
 
 use crate::motion::{self, AnimationExt as _, Motion};
 
+fn toolbar_bottom() -> Pixels {
+    px(super::title_bar::chrome_top() + TOOLBAR_HEIGHT)
+}
+
 impl Shell {
     fn overlay(
         &self,
@@ -33,7 +37,7 @@ impl Shell {
             Overlay::RowMenu | Overlay::Menu | Overlay::SyncActions
         );
         let viewport = window.viewport_size();
-        let toolbar_top = px(super::title_bar::chrome_top() + TOOLBAR_HEIGHT);
+        let toolbar_bottom = toolbar_bottom();
         let popup = match overlay {
             // In the menu bar, Desktop opens one menu pane under its button.
             Overlay::Menu if super::title_bar::TITLE_BAR => {
@@ -45,17 +49,19 @@ impl Shell {
                 // The overlay layer starts under the title bar (see below), so this is its top.
                 Some((px(left), px(0.), px(270.)))
             }
-            Overlay::Menu => Some((px(TOOLBAR_PADDING), toolbar_top, px(470.))),
-            Overlay::Repositories => Some((px(repository_left), toolbar_top, px(repository_width))),
-            Overlay::Worktrees => Some((px(repository_left), toolbar_top, px(394.))),
-            Overlay::Branches => Some((px(branch_left), toolbar_top, px(400.))),
+            Overlay::Menu => Some((px(TOOLBAR_PADDING), toolbar_bottom, px(470.))),
+            Overlay::Repositories => {
+                Some((px(repository_left), toolbar_bottom, px(repository_width)))
+            }
+            Overlay::Worktrees => Some((px(repository_left), toolbar_bottom, px(394.))),
+            Overlay::Branches => Some((px(branch_left), toolbar_bottom, px(400.))),
             // Desktop lists pull requests in the same foldout, under its second tab.
-            Overlay::PullRequests => Some((px(branch_left), toolbar_top, px(480.))),
-            Overlay::SyncActions => Some((px(sync_left), toolbar_top, px(210.))),
+            Overlay::PullRequests => Some((px(branch_left), toolbar_bottom, px(480.))),
+            Overlay::SyncActions => Some((px(sync_left), toolbar_bottom, px(210.))),
             // Desktop's filter options popover, under the button left of the changes filter.
             Overlay::ChangeListOptions => Some((
                 px(8.),
-                toolbar_top + px(metrics::TAB_BAR_HEIGHT + 8. + metrics::CONTROL_HEIGHT + 4.),
+                toolbar_bottom + px(metrics::TAB_BAR_HEIGHT + 8. + metrics::CONTROL_HEIGHT + 4.),
                 px(260.),
             )),
             Overlay::RowMenu => self.dialog.row_menu.as_ref().map(|menu| {
@@ -583,7 +589,11 @@ impl Shell {
                             layer.child(
                                 div()
                                     .absolute()
-                                    .top(if below_title_bar { px(0.) } else { toolbar_top })
+                                    .top(if below_title_bar {
+                                        px(0.)
+                                    } else {
+                                        toolbar_bottom
+                                    })
                                     .left_0()
                                     .right_0()
                                     .bottom_0()
@@ -596,7 +606,7 @@ impl Shell {
             .into_any_element()
     }
 
-    /// Desktop's `--overlay-background-color`, behind dialogs and toolbar foldouts.
+    /// Desktop's `--overlay-background-color`, shared by menus, dialogs and sync.
     fn overlay_background(&self, window: &Window) -> gpui::Hsla {
         gpui::black().opacity(if self.is_dark(window) { 0.5 } else { 0.4 })
     }
@@ -3291,6 +3301,24 @@ impl Render for Shell {
                             .overflow_hidden()
                             .child(self.content(colors, cx)),
                     ),
+            )
+            .when(
+                !has_overlay
+                    && (self.sync_operation.is_some()
+                        || matches!(self.running_work(), Some(RunningWork::ReviewingSync(_)))),
+                |shell| {
+                    // Keep transfer progress and Cancel clear in the toolbar.
+                    shell.child(
+                        div()
+                            .debug_selector(|| "sync-backdrop".to_owned())
+                            .absolute()
+                            .top(toolbar_bottom())
+                            .left_0()
+                            .right_0()
+                            .bottom_0()
+                            .bg(self.overlay_background(window)),
+                    )
+                },
             )
             .child(self.dialog_backdrop(window))
             .when_some(self.overlay, |el, overlay| {

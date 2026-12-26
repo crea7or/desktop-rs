@@ -1113,6 +1113,7 @@ async fn a_running_sync_is_cancelled_from_its_button(cx: &mut TestAppContext) {
     };
     draw(&mut window);
     assert!(window.debug_bounds("cancel-sync").is_none());
+    assert!(window.debug_bounds("sync-backdrop").is_none());
     let token = CancelToken::default();
     let running = token.clone();
     shell.update_in(&mut window, |shell, _, cx| {
@@ -1122,9 +1123,20 @@ async fn a_running_sync_is_cancelled_from_its_button(cx: &mut TestAppContext) {
     draw(&mut window);
     let cancel = window.debug_bounds("cancel-sync").unwrap();
     let button = window.debug_bounds("sync-button").unwrap();
+    let backdrop = window.debug_bounds("sync-backdrop").unwrap();
+    assert!(backdrop.top() >= button.bottom());
     assert_eq!(cancel.size.width, px(34.));
     assert_eq!(cancel.right(), button.right());
     assert_eq!(cancel.size.height, button.size.height);
     window.simulate_click(cancel.center(), gpui::Modifiers::default());
     assert!(token.is_cancelled());
+    draw(&mut window);
+    assert!(window.debug_bounds("sync-backdrop").is_some());
+
+    shell.update_in(&mut window, |shell, _, cx| {
+        shell.sync_operation.take();
+        cx.notify();
+    });
+    draw(&mut window);
+    assert!(window.debug_bounds("sync-backdrop").is_none());
 }
