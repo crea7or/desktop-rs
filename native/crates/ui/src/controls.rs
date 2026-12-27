@@ -21,6 +21,7 @@ mod octicons_generated;
 pub mod metrics {
     /// `--toolbar-height`.
     pub const TOOLBAR_HEIGHT: f32 = 50.;
+    pub const TOOLBAR_ACTION_WIDTH: f32 = 230.;
     /// `--tab-bar-height`.
     pub const TAB_BAR_HEIGHT: f32 = 29.;
     /// `--button-height` and `--text-field-height`.

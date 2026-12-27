@@ -128,8 +128,7 @@ impl Shell {
                 });
             }
         })
-        .w(px(176.))
-        .flex_none()
+        .w_full()
         .child(octicon(
             if expanded {
                 Octicon::TRIANGLE_UP

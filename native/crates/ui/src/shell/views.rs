@@ -3132,10 +3132,7 @@ impl Render for Shell {
                             },
                         ),
                     )
-                    .when(self.inspection().is_some(), |toolbar| {
-                        toolbar.child(self.sync_controls(!has_overlay, colors, cx))
-                    })
-                    .child(self.commands_toolbar(colors, cx)),
+                    .child(self.repository_toolbar_actions(!has_overlay, colors, cx)),
             )
             .children(self.check_notice_view(colors, cx))
             .children(self.push_recovery_view(colors, cx))

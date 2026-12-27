@@ -1,8 +1,17 @@
 use super::*;
-use crate::controls::{Octicon, octicon, toolbar_action_button};
+use crate::controls::{Octicon, metrics, octicon, toolbar_action_button};
 use desktop_core::{
     LfsSetup, LocalAction, RemoteEdit, RemoteRefEdit, Status, SyncKind, TransportTool,
 };
+
+fn toolbar_action_slot() -> gpui::Div {
+    div()
+        .relative()
+        .h_full()
+        .w(px(metrics::TOOLBAR_ACTION_WIDTH))
+        .min_w_0()
+        .flex_shrink(1.)
+}
 
 fn primary_sync(status: &Status) -> SyncKind {
     if status.branch.is_none() {
@@ -843,14 +852,15 @@ impl Shell {
         })
     }
 
-    pub(super) fn sync_controls(
+    pub(super) fn repository_toolbar_actions(
         &self,
         enabled: bool,
         colors: Palette,
         cx: &Context<Self>,
     ) -> gpui::AnyElement {
+        let commands = toolbar_action_slot().child(self.commands_toolbar(colors, cx));
         let Some(inspection) = self.inspection() else {
-            return div().into_any_element();
+            return commands.into_any_element();
         };
         let active = enabled && self.activity().quiet() && inspection.operation.is_none();
         // Desktop offers to publish a repository without remotes in place of push/pull.
@@ -864,17 +874,25 @@ impl Shell {
                 .h_full()
                 .min_w_0()
                 .flex_shrink(1.)
-                .child(toolbar_action_button(
-                    "publish-repository",
-                    Octicon::UPLOAD,
-                    "Publish repository",
-                    "Publish this repository to GitHub",
-                    active,
-                    false,
-                    None,
-                    colors,
-                    cx.listener(|this, _, window, cx| this.open_github_publication(window, cx)),
-                ))
+                .child(
+                    toolbar_action_slot().child(
+                        toolbar_action_button(
+                            "publish-repository",
+                            Octicon::UPLOAD,
+                            "Publish repository",
+                            "Publish this repository to GitHub",
+                            active,
+                            false,
+                            None,
+                            colors,
+                            cx.listener(|this, _, window, cx| {
+                                this.open_github_publication(window, cx)
+                            }),
+                        )
+                        .w_full(),
+                    ),
+                )
+                .child(commands)
                 .into_any_element();
         }
         let kind = primary_sync(&inspection.status);
@@ -974,12 +992,7 @@ impl Shell {
             .min_w_0()
             .flex_shrink(1.)
             .child(
-                div()
-                    .relative()
-                    .h_full()
-                    .w(px(230.))
-                    .min_w_0()
-                    .flex_shrink(1.)
+                toolbar_action_slot()
                     .child(
                         toolbar_action_button(
                             sync_action_id(kind),
@@ -1093,6 +1106,7 @@ impl Shell {
                     },
                 )),
             )
+            .child(commands)
             .into_any_element()
     }
 
