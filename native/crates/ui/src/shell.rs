@@ -1338,6 +1338,9 @@ impl Shell {
                         shell.inactive_drafts.remove(&id);
                         shell.inactive_changes.remove(&id);
                         shell.local_partials.remove(&id);
+                        if shell.settings.pending_local_tags.remove(&id.0).is_some() {
+                            shell.queue_save(window, cx);
+                        }
                         shell.notice = Some("Repository forgotten.".into());
                         window.focus(&shell.root_focus, cx);
                     }

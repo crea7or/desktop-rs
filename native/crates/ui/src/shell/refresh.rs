@@ -134,6 +134,18 @@ impl Shell {
                     shell.error = None;
                     shell.changes.reconcile(&after.status.changes);
                     shell.reconcile_partials(repository, &after.status);
+                    if shell.refresh_pending.is_none() {
+                        shell.retain_pending_local_tags(
+                            repository,
+                            |name, object| {
+                                after.refs.iter().any(|reference| {
+                                    reference.name == name && reference.object.as_str() == object
+                                })
+                            },
+                            window,
+                            cx,
+                        );
+                    }
                     shell.commit_author_stale = true;
                     let history_changed = before.as_ref().is_none_or(|previous| {
                         previous.worktree != after.worktree

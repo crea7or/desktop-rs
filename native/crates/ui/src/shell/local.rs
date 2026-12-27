@@ -1418,6 +1418,20 @@ impl Shell {
         );
         let interaction = cancel.clone();
         let repository = registration.id;
+        let queued_tag = match &request.action {
+            LocalAction::CreateTag { name, commit } => Some((
+                format!("refs/tags/{name}"),
+                commit.as_str().to_owned(),
+                true,
+            )),
+            LocalAction::ChangeRemoteRef(review) => match &review.edit {
+                desktop_core::RemoteRefEdit::PublishTag { tag, .. } => {
+                    Some((tag.name.clone(), tag.object.as_str().to_owned(), false))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
         let worker = cx.background_spawn(async move {
             if tutorial.is_some() && matches!(request.action, LocalAction::ChangeRemoteRef(_)) {
                 return LocalOutcome::Refused(
@@ -1500,6 +1514,24 @@ impl Shell {
                 shell.notice = Some(
                     match result {
                         LocalOutcome::Applied(message) => {
+                            if let Some((name, object, created)) = queued_tag {
+                                if created {
+                                    shell
+                                        .settings
+                                        .pending_local_tags
+                                        .entry(repository.0)
+                                        .or_default()
+                                        .insert(name, object);
+                                    shell.queue_save(window, cx);
+                                } else {
+                                    shell.retain_pending_local_tags(
+                                        repository,
+                                        |pending, tip| pending != name || tip != object,
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            }
                             if let Some((id, email)) = tutorial_identity
                                 && let Some(state) = &mut shell.settings.github_tutorial
                                 && state.worktree == id

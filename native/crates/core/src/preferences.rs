@@ -519,6 +519,8 @@ pub struct Preferences {
     pub active_copilot_account: Option<String>,
     pub copilot_app_executable: Option<std::path::PathBuf>,
     pub ai_commands: crate::AiCommands,
+    /// Tag refs created in the app and queued for review, by registration ID and object ID.
+    pub pending_local_tags: BTreeMap<i64, BTreeMap<String, String>>,
     /// The repository selected last, reopened at the next start as Desktop does.
     pub last_repository: Option<crate::RepositoryId>,
 }
@@ -541,6 +543,7 @@ impl Default for Preferences {
             active_copilot_account: None,
             copilot_app_executable: None,
             ai_commands: crate::AiCommands::default(),
+            pending_local_tags: BTreeMap::new(),
             last_repository: None,
         }
     }

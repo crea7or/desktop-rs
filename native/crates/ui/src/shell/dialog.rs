@@ -31,7 +31,7 @@ pub(super) struct DialogState {
     pub(super) ai_command: Option<super::ai_commands::AiCommandPanel>,
     pub(super) stash_listing: Option<super::local::StashListing>,
     pub(super) remote_inventory: Option<Result<desktop_core::RemoteInventory, String>>,
-    pub(super) pending_tags: Option<(String, Result<Vec<desktop_core::PendingTag>, String>)>,
+    pub(super) pending_tags: Option<Result<(String, Vec<desktop_core::PendingTag>), String>>,
     pub(super) remote_editor: Option<super::remotes::RemoteEditor>,
     pub(super) remote_task: Option<(Task<()>, CancelToken)>,
     pub(super) recovery_review: Option<Result<desktop_core::RecoveryReview, String>>,

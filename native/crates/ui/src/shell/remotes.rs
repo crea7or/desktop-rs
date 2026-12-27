@@ -113,27 +113,84 @@ pub(super) enum RemoteEditor {
 }
 
 impl Shell {
-    fn open_pending_tags(&mut self, remote: String, window: &mut Window, cx: &mut Context<Self>) {
+    fn pending_local_tag_count(&self) -> usize {
+        self.active
+            .and_then(|id| self.settings.pending_local_tags.get(&id.0))
+            .map_or(0, |tags| tags.len())
+    }
+
+    pub(super) fn retain_pending_local_tags(
+        &mut self,
+        repository: RepositoryId,
+        mut retain: impl FnMut(&str, &str) -> bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tags) = self.settings.pending_local_tags.get_mut(&repository.0) else {
+            return;
+        };
+        let before = tags.len();
+        tags.retain(|name, object| retain(name, object));
+        let changed = before != tags.len();
+        if tags.is_empty() {
+            self.settings.pending_local_tags.remove(&repository.0);
+        }
+        if changed {
+            self.queue_save(window, cx);
+        }
+    }
+
+    fn open_pending_tags(
+        &mut self,
+        remote: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(registration) = self.active.and_then(|id| self.registration(id)).cloned() else {
             return;
         };
         let access = &self.services.repositories;
         let service = access.service.clone();
+        let queued = self
+            .settings
+            .pending_local_tags
+            .get(&registration.id.0)
+            .cloned();
         self.dismiss(window, cx);
         self.open(Overlay::PendingTags, window, cx);
         let cancel = CancelToken::default();
         let work_token = cancel.clone();
         let task = cx.spawn_in(window, async move |weak, cx| {
             let id = registration.id;
-            let (remote, result) = cx
+            let result = cx
                 .background_spawn(async move {
-                    let result = service.pending_tags(&registration, &remote, &work_token);
-                    (remote, result)
+                    let remote = match remote {
+                        Some(remote) => remote,
+                        None => {
+                            let inventory = service.remote_inventory(&registration, &work_token)?;
+                            let mut matches = inventory.remotes.iter().filter(|remote| {
+                                inventory.upstream.as_deref()
+                                    .and_then(|upstream| upstream.strip_prefix(remote.name.as_str()))
+                                    .is_some_and(|remainder| remainder.starts_with('/'))
+                            });
+                            match (matches.next(), matches.next(), inventory.remotes.as_slice()) {
+                                (Some(remote), None, _) | (_, _, [remote]) => remote.name.clone(),
+                                _ => return Err("Choose a destination in Manage remotes to review its pending tags.".into()),
+                            }
+                        }
+                    };
+                    service.pending_tags(&registration, &remote, &work_token).map(|tags| (remote, tags))
                 })
                 .await;
-            let _ = weak.update_in(cx, |shell, _, cx| {
+            let _ = weak.update_in(cx, |shell, window, cx| {
                 if shell.overlay == Some(Overlay::PendingTags) && shell.active == Some(id) {
-                    shell.dialog.pending_tags = Some((remote, result.map_err(String::from)));
+                    if let (Some(queued), Ok((_, remote_pending))) = (&queued, &result) {
+                        shell.retain_pending_local_tags(id, |name, object| {
+                            queued.get(name).is_none_or(|tip| tip != object)
+                                || remote_pending.iter().any(|item| item.tag.name == name)
+                        }, window, cx);
+                    }
+                    shell.dialog.pending_tags = Some(result.map_err(String::from));
                     shell.dialog.remote_task.take();
                     cx.notify();
                 }
@@ -148,14 +205,14 @@ impl Shell {
         cx: &Context<Self>,
     ) -> gpui::AnyElement {
         let panel = div().flex().flex_col().gap_2();
-        let Some((remote, result)) = self.dialog.pending_tags.as_ref() else {
+        let Some(result) = self.dialog.pending_tags.as_ref() else {
             return panel
                 .child(text!("Checking the remote's tags…"))
                 .into_any_element();
         };
         match result {
             Err(message) => panel.child(text!(message.clone())).into_any_element(),
-            Ok(tags) => panel
+            Ok((remote, tags)) => panel
                 .when(tags.is_empty(), |panel| {
                     panel.child(text!("All local tags match this destination."))
                 })
@@ -896,6 +953,13 @@ impl Shell {
                 .into_any_element();
         }
         let kind = primary_sync(&inspection.status);
+        let tag_count = self.pending_local_tag_count();
+        let review_tags = kind == SyncKind::Fetch && tag_count > 0;
+        let tag_detail = if tag_count == 1 {
+            "1 tag to review".to_owned()
+        } else {
+            format!("{tag_count} tags to review")
+        };
         // Desktop's push/pull button: the verb and remote, then when the remote was last
         // fetched, and the ahead/behind counts.
         let remote = inspection
@@ -911,6 +975,7 @@ impl Shell {
             SyncKind::Pull => format!("Pull {remote}"),
             SyncKind::Push | SyncKind::PushTo => format!("Push {remote}"),
             SyncKind::ForcePush => format!("Force push {remote}"),
+            SyncKind::Fetch if review_tags => "Publish tags…".to_owned(),
             SyncKind::Fetch | SyncKind::FetchPrune => format!("Fetch {remote}"),
         };
         let fetched = self
@@ -954,6 +1019,7 @@ impl Shell {
                 };
                 (title, detail)
             }
+            None if review_tags => (title, tag_detail.clone()),
             None => (title, last_fetched),
         };
         let busy = running.map(|(kind, progress)| transfer_fraction(kind, progress));
@@ -964,7 +1030,7 @@ impl Shell {
             }
             _ => (title, last_fetched, busy),
         };
-        let tracking = match (&inspection.status.upstream, inspection.status.divergence) {
+        let mut tracking = match (&inspection.status.upstream, inspection.status.divergence) {
             (Some(upstream), Some((0, 0))) => format!("Up to date with {upstream}"),
             (Some(_), Some((ahead, 0))) => format!("{ahead} ahead"),
             (Some(_), Some((0, behind))) => format!("{behind} behind"),
@@ -973,6 +1039,10 @@ impl Shell {
             (None, _) if inspection.status.branch.is_some() => "No upstream".into(),
             _ => "Detached HEAD".into(),
         };
+        if tag_count > 0 {
+            tracking.push_str(" · ");
+            tracking.push_str(&tag_detail);
+        }
         let icon = match kind {
             SyncKind::Pull => Octicon::ARROW_DOWN,
             SyncKind::Push | SyncKind::PushTo | SyncKind::ForcePush
@@ -981,6 +1051,7 @@ impl Shell {
                 Octicon::UPLOAD
             }
             SyncKind::Push | SyncKind::PushTo | SyncKind::ForcePush => Octicon::ARROW_UP,
+            SyncKind::Fetch if review_tags => Octicon::TAG,
             SyncKind::Fetch | SyncKind::FetchPrune => Octicon::SYNC,
         };
         let expanded = self.overlay == Some(Overlay::SyncActions);
@@ -995,7 +1066,11 @@ impl Shell {
                 toolbar_action_slot()
                     .child(
                         toolbar_action_button(
-                            sync_action_id(kind),
+                            if review_tags {
+                                "publish-local-tags"
+                            } else {
+                                sync_action_id(kind)
+                            },
                             icon,
                             &title,
                             &last_fetched,
@@ -1004,7 +1079,11 @@ impl Shell {
                             busy,
                             colors,
                             cx.listener(move |this, _, window, cx| {
-                                this.sync(kind, None, window, cx);
+                                if review_tags {
+                                    this.open_pending_tags(None, window, cx);
+                                } else {
+                                    this.sync(kind, None, window, cx);
+                                }
                             }),
                         )
                         .when(busy.is_none() && (ahead > 0 || behind > 0), |button| {
@@ -1032,6 +1111,24 @@ impl Shell {
                                                 .size(px(12.)),
                                         )
                                     }),
+                            )
+                        })
+                        .when(busy.is_none() && tag_count > 0 && !review_tags, |button| {
+                            button.child(
+                                div()
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(2.))
+                                    .px(px(6.))
+                                    .py(px(1.))
+                                    .rounded_full()
+                                    .bg(colors.toolbar_hover)
+                                    .type_small()
+                                    .child(text!(tag_count.to_string()))
+                                    .child(
+                                        octicon(Octicon::TAG, colors.toolbar_text).size(px(12.)),
+                                    ),
                             )
                         })
                         .aria_description(tracking)
@@ -1155,6 +1252,15 @@ impl Shell {
                     cx.listener(|this, _, window, cx| {
                         this.sync(SyncKind::ForcePush, None, window, cx)
                     }),
+                ))
+            })
+            .when(self.pending_local_tag_count() > 0, |panel| {
+                panel.child(menu_item(
+                    "remote-action-review-tags",
+                    "Review pending tags…",
+                    active,
+                    colors,
+                    cx.listener(|this, _, window, cx| this.open_pending_tags(None, window, cx)),
                 ))
             })
             .child(menu_separator(colors))
@@ -1628,7 +1734,7 @@ impl Shell {
                     ))
                     .child(button(
                         ("review-pending-tags", index), "Review pending tags…", self.activity().idle(), colors,
-                        cx.listener(move |this, _, window, cx| this.open_pending_tags(tags_remote.clone(), window, cx)),
+                        cx.listener(move |this, _, window, cx| this.open_pending_tags(Some(tags_remote.clone()), window, cx)),
                     ))
                     .child(button(
                         ("fetch-prune-remote", index),

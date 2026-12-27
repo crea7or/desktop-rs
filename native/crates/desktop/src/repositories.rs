@@ -1105,7 +1105,13 @@ impl LocalWrites for GitRepositories {
             let reviewing_write = assisted
                 || matches!(
                     &request.action,
-                    LocalAction::ApplyConflictSuggestions(_) | LocalAction::CheckoutTracking(_)
+                    LocalAction::ApplyConflictSuggestions(_)
+                        | LocalAction::CheckoutTracking(_)
+                        | LocalAction::CreateTag { .. }
+                        | LocalAction::ChangeRemoteRef(desktop_core::RemoteRefReview {
+                            edit: desktop_core::RemoteRefEdit::PublishTag { .. },
+                            ..
+                        })
                 );
             let deadline =
                 reviewing_write.then(|| std::time::Instant::now() + Duration::from_secs(5));
