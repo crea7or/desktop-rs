@@ -10,7 +10,7 @@ pub(super) struct DialogState {
     /// The local branch being renamed in place in the branch foldout, with its name field.
     pub(super) branch_rename: Option<(desktop_core::Reference, Entity<InputState>, Subscription)>,
     /// The repository row whose Desktop context menu is open, and where it opened.
-    pub(super) repository_menu: Option<(RepositoryId, gpui::Point<gpui::Pixels>)>,
+    pub(super) repository_menu: Option<((&'static str, usize), gpui::Point<gpui::Pixels>)>,
     pub(super) credential_dialog: Option<super::credentials::CredentialDialog>,
     /// The branch-foldout row whose extra actions are shown.
     pub(super) expanded_reference: Option<String>,

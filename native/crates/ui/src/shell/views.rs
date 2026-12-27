@@ -1042,6 +1042,15 @@ impl Shell {
                     ));
                     for registration in rows {
                         let id = registration.id;
+                        // Recent repeats entries from the full list. GPUI needs a distinct
+                        // identity for each row, even though both select the same repository.
+                        let row_kind =
+                            if matches!(group, super::repository_list::RepositoryGroup::Recent) {
+                                "recent-repository-choice"
+                            } else {
+                                "repository-choice"
+                            };
+                        let row_id = (row_kind, id.0 as usize);
                         let path = registration.path.to_string_lossy().into_owned();
                         let missing = self.unavailable_repositories.contains(&id);
                         let description = if missing {
@@ -1054,7 +1063,7 @@ impl Shell {
                         let menu_open = self
                             .dialog
                             .repository_menu
-                            .filter(|(open, _)| *open == id)
+                            .filter(|(open, _)| *open == row_id)
                             .map(|(_, at)| at);
                         if let Some(at) = menu_open {
                             list = list.child(self.repository_row_menu(
@@ -1069,7 +1078,7 @@ impl Shell {
                         }
                         list = list.child(
                             list_row(
-                                ("repository-choice", id.0 as usize),
+                                row_id,
                                 label.clone(),
                                 selected,
                                 true,
@@ -1084,7 +1093,8 @@ impl Shell {
                                 MouseButton::Right,
                                 cx.listener(
                                     move |this, event: &gpui::MouseDownEvent, window, cx| {
-                                        this.dialog.repository_menu = Some((id, event.position));
+                                        this.dialog.repository_menu =
+                                            Some((row_id, event.position));
                                         window.focus(&this.pointer_menu_focus, cx);
                                         cx.stop_propagation();
                                         cx.notify();
