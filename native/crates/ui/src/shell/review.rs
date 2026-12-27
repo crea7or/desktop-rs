@@ -11,7 +11,7 @@ use desktop_core::{
 };
 use gpui::EventEmitter;
 use gpui_component::slider::{SliderEvent, SliderState, SliderValue};
-use std::{collections::BTreeSet, ops::RangeInclusive};
+use std::{cell::Cell, collections::BTreeSet, ops::RangeInclusive, rc::Rc};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct ViewOptions {
@@ -46,15 +46,18 @@ enum ReviewOption {
 pub(super) const ROW_HEIGHT: f32 = 20.;
 
 /// The diff's list state: rows of measured height, so long lines wrap as in Desktop.
-pub(super) struct DiffScroll(gpui::ListState);
+#[derive(Clone)]
+pub(super) struct DiffScroll {
+    list: gpui::ListState,
+    viewport_width: Rc<Cell<gpui::Pixels>>,
+}
 
 impl Default for DiffScroll {
     fn default() -> Self {
-        Self(gpui::ListState::new(
-            0,
-            gpui::ListAlignment::Top,
-            gpui::px(400.),
-        ))
+        Self {
+            list: gpui::ListState::new(0, gpui::ListAlignment::Top, gpui::px(400.)),
+            viewport_width: Rc::default(),
+        }
     }
 }
 
@@ -62,7 +65,18 @@ impl std::ops::Deref for DiffScroll {
     type Target = gpui::ListState;
 
     fn deref(&self) -> &gpui::ListState {
-        &self.0
+        &self.list
+    }
+}
+
+impl DiffScroll {
+    fn restore_height_hints_after_layout(&self) {
+        let width = self.list.viewport_bounds().size.width;
+        // A width change clears GPUI's height hints. Restore them after layout so
+        // the scrollbar covers unmeasured rows while wrapped rows stay virtualized.
+        if self.viewport_width.replace(width) != width {
+            self.list.clone().with_uniform_item_height(px(ROW_HEIGHT));
+        }
     }
 }
 

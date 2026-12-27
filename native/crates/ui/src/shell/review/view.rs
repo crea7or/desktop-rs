@@ -1,5 +1,6 @@
 use super::*;
 use desktop_core::diff::Syntax;
+use gpui_component::scroll::{Scrollbar, ScrollbarMode};
 
 /// The diff options button's width; the popover's right edge lines up with its own.
 const OPTIONS_BUTTON_WIDTH: f32 = 42.;
@@ -712,6 +713,7 @@ impl DiffView {
         let data = Arc::clone(review);
         let highlights = Arc::clone(&self.state.highlights);
         let inner = Arc::clone(&self.state.inner);
+        let scroll = self.state.scroll.clone();
         panel
             // Desktop gives a commit's diff no notice: it is read-only by nature.
             .when_some(
@@ -814,6 +816,7 @@ impl DiffView {
                     .flex_1()
                     .min_h_0()
                     .min_w_0()
+                    .relative()
                     // Desktop wraps long lines: rows have measured heights and no
                     // horizontal scrolling.
                     .child(
@@ -1324,6 +1327,20 @@ impl DiffView {
                             })
                             .size_full(),
                         ),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .child(gpui::canvas(
+                                move |_, _, _| scroll.restore_height_hints_after_layout(),
+                                |_, _, _, _| {},
+                            ))
+                            .child(
+                                Scrollbar::vertical(&*self.state.scroll)
+                                    .mode(ScrollbarMode::Always)
+                                    .viewport_from_layout(),
+                            ),
                     ),
             )
             .into_any_element()
