@@ -204,7 +204,7 @@ impl Shell {
                     },
                     ready
                         && self.session_task.is_none()
-                        && !self.refresh_pending
+                        && self.refresh_pending.is_none()
                         && self.inspection().is_some(),
                     colors,
                     cx.listener(move |shell, _, window, cx| {

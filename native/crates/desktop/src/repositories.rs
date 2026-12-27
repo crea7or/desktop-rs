@@ -2,8 +2,8 @@ use desktop_core::{
     AssistedSources, BranchComparison, CancelToken, Change, Commit, CommitReceipt, ComparisonRange,
     ComparisonSide, CreateRepository, HistoryCursor, HistoryPage, HistoryReadError, LocalAction,
     LocalOutcome, LocalRequest, LocalWrites, Registration, RegistrationLocation, RemoteOperations,
-    RepositoryId, RepositoryReads, RepositoryWatch, SessionOutcome, SessionService, Snapshot,
-    SyncKind, SyncPreferences, SyncReview, Worktree,
+    RepositoryChange, RepositoryId, RepositoryReads, RepositoryWatch, SessionOutcome,
+    SessionService, Snapshot, SyncKind, SyncPreferences, SyncReview, Worktree,
 };
 use desktop_git::{Error, Git};
 use desktop_storage::Store;
@@ -592,7 +592,7 @@ impl RepositoryReads for GitRepositories {
     fn watch(
         &self,
         worktree: &Worktree,
-        invalidate: Box<dyn Fn() + Send>,
+        invalidate: Box<dyn Fn(RepositoryChange) + Send>,
     ) -> Result<Box<dyn RepositoryWatch>, desktop_core::ServiceError> {
         desktop_platform::watch_worktree(worktree, invalidate).map_err(|_| {
             "Folder monitoring is unavailable. You can refresh the repository with F5.".into()

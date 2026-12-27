@@ -1587,7 +1587,7 @@ impl Shell {
                                     .search
                                     .update(cx, |input, cx| input.set_value(order, window, cx));
                             }
-                            shell.refresh_pending = false;
+                            shell.refresh_pending = None;
                             shell.refresh(window, cx);
                             return;
                         }
@@ -1602,7 +1602,7 @@ impl Shell {
                     shell.notice = Some(format!("{result} {detail}").into());
                 }
                 shell.success_notice = succeeded.then(|| shell.notice.clone()).flatten();
-                shell.refresh_pending = false;
+                shell.refresh_pending = None;
                 shell.refresh(window, cx);
                 cx.notify();
             });

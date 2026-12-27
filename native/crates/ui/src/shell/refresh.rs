@@ -1,6 +1,6 @@
 use super::*;
 use desktop_core::Worktree;
-use std::time::Duration;
+use std::{path::Path, sync::Mutex, time::Duration};
 
 pub(super) struct Monitoring {
     target: Worktree,
@@ -9,21 +9,42 @@ pub(super) struct Monitoring {
 
 impl Shell {
     pub(super) fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.refresh_for_change(RepositoryChange::Unknown, window, cx);
+    }
+
+    pub(super) fn resume_refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(change) = self.refresh_pending.take() else {
+            return false;
+        };
+        self.refresh_for_change(change, window, cx);
+        true
+    }
+
+    fn refresh_for_change(
+        &mut self,
+        change: RepositoryChange,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(repository) = self.active else {
             return;
         };
-        if self.quitting || self.registration_edit {
+        if self.quitting {
             return;
         }
-        if self.activity().busy() {
-            self.refresh_pending = true;
-        } else if self.session_task.is_some() {
-            self.invalidate_worktree_review(cx);
-            self.refresh_pending = true;
-        } else {
-            self.invalidate_worktree_review(cx);
-            self.read_session(repository, true, window, cx);
+        if self.activity().busy() || self.registration_edit || self.session_task.is_some() {
+            accumulate_change(&mut self.refresh_pending, change);
+            return;
         }
+        if self
+            .review_query(cx)
+            .as_ref()
+            .and_then(desktop_core::DiffQuery::change)
+            .is_some_and(|selected| affects_change(&change, selected))
+        {
+            self.invalidate_worktree_review(cx);
+        }
+        self.read_session(repository, true, window, cx);
     }
 
     pub(super) fn read_session(
@@ -168,9 +189,7 @@ impl Shell {
                     }
                 }
                 shell.finish_github_link(repository, window, cx);
-                if std::mem::take(&mut shell.refresh_pending) {
-                    shell.refresh(window, cx);
-                } else {
+                if !shell.resume_refresh(window, cx) {
                     shell.maybe_auto_suggest_conflicts(repository, window, cx);
                 }
                 cx.notify();
@@ -304,12 +323,17 @@ impl Shell {
         let access = &self.services.repositories;
         let service = Arc::clone(&access.service);
         let target = worktree.clone();
+        // Keep a bounded path set and coalesce wake-ups separately. A full channel
+        // must never discard a path from a batch.
+        let changes = Arc::new(Mutex::new(Some(RepositoryChange::Unknown)));
+        let incoming = changes.clone();
         let (events, receiver) = async_channel::bounded(1);
         let initial = events.clone();
         let worker = cx.background_spawn(async move {
             service.watch(
                 &target,
-                Box::new(move || {
+                Box::new(move |change| {
+                    accumulate_change(&mut incoming.lock().unwrap(), change);
                     let _ = events.try_send(());
                 }),
             )
@@ -333,13 +357,15 @@ impl Shell {
             drop(initial);
             while receiver.recv().await.is_ok() {
                 executor.timer(Duration::from_millis(200)).await;
-                let _ = receiver.try_recv();
+                let Some(change) = changes.lock().unwrap().take() else {
+                    continue;
+                };
                 if weak
                     .update_in(cx, |shell, window, cx| {
                         if shell.active != Some(repository) || shell.quitting {
                             return false;
                         }
-                        shell.refresh(window, cx);
+                        shell.refresh_for_change(change, window, cx);
                         true
                     })
                     .ok()
@@ -353,6 +379,88 @@ impl Shell {
             target: worktree.clone(),
             _task: task,
         });
+    }
+}
+
+fn accumulate_change(pending: &mut Option<RepositoryChange>, change: RepositoryChange) {
+    if let Some(previous) = pending {
+        previous.merge(change);
+    } else {
+        *pending = Some(change);
+    }
+}
+
+fn affects_change(event: &RepositoryChange, selected: &Change) -> bool {
+    let RepositoryChange::Paths(paths) = event else {
+        return true;
+    };
+    std::iter::once(&selected.path)
+        .chain(selected.original.as_ref())
+        .any(|path| {
+            let Ok(path) = std::str::from_utf8(path.bytes()) else {
+                return true;
+            };
+            paths
+                .iter()
+                .any(|reported| paths_overlap(Path::new(path), &reported.path, reported.subtree))
+        })
+}
+
+fn paths_overlap(selected: &Path, reported: &Path, subtree: bool) -> bool {
+    // Directory moves can affect files below them. Events inside a selected
+    // submodule can also change the diff shown for that submodule.
+    if !subtree && selected.components().count() > reported.components().count() {
+        return false;
+    }
+    selected
+        .components()
+        .zip(reported.components())
+        .all(|(a, b)| {
+            if cfg!(windows) {
+                match (a.as_os_str().to_str(), b.as_os_str().to_str()) {
+                    (Some(a), Some(b)) => {
+                        a.eq_ignore_ascii_case(b) || a.to_uppercase() == b.to_uppercase()
+                    }
+                    _ => true,
+                }
+            } else {
+                a == b
+            }
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use desktop_core::{ChangeKind, GitPath, WorktreeChangePath};
+
+    #[test]
+    fn queued_changes_keep_all_paths_and_match_rename_sources_and_directories() {
+        let selected = Change {
+            path: GitPath::new(b"folder/new.txt".to_vec()),
+            original: Some(GitPath::new(b"old.txt".to_vec())),
+            kind: ChangeKind::Renamed,
+            index: b'R',
+            worktree: b'.',
+            submodule: None,
+        };
+        let path_change = |path: &str, subtree| {
+            RepositoryChange::Paths(
+                [WorktreeChangePath {
+                    path: path.into(),
+                    subtree,
+                }]
+                .into(),
+            )
+        };
+        let mut pending = Some(path_change("folder/new.txt.bak", true));
+        assert!(!affects_change(pending.as_ref().unwrap(), &selected));
+        assert!(!affects_change(&path_change("folder", false), &selected));
+        assert!(affects_change(&path_change("folder", true), &selected));
+        accumulate_change(&mut pending, path_change("old.txt", false));
+        assert!(affects_change(pending.as_ref().unwrap(), &selected));
+        accumulate_change(&mut pending, RepositoryChange::Unknown);
+        assert!(matches!(pending, Some(RepositoryChange::Unknown)));
     }
 }
 

@@ -3,8 +3,9 @@ use crate::typography::Typography as _;
 use anyhow::Result;
 use desktop_core::{
     CancelToken, Capabilities, Change, ChangesState, Key, LocalRequest, ObjectId, Onboarding,
-    Preferences, QuitPolicy, Rect, Registration, RepositoryId, RepositoryService, Section, Session,
-    SessionService, SessionState, Theme, UncommittedStrategy, Value, sidebar_width,
+    Preferences, QuitPolicy, Rect, Registration, RepositoryChange, RepositoryId, RepositoryService,
+    Section, Session, SessionService, SessionState, Theme, UncommittedStrategy, Value,
+    sidebar_width,
 };
 use gpui::{
     App, Bounds, Context, ElementId, Entity, FocusHandle, Focusable, KeyBinding, MouseButton,
@@ -383,7 +384,7 @@ pub struct Shell {
     registration_edit: bool,
     session_task: Option<Task<()>>,
     monitoring: Option<refresh::Monitoring>,
-    refresh_pending: bool,
+    refresh_pending: Option<RepositoryChange>,
     /// History's commit list, comparison and commit details, its own entity.
     history: Entity<history::HistoryView>,
     /// The branch graph and its runs, its own entity.
@@ -727,7 +728,7 @@ impl Shell {
             registration_edit: false,
             session_task: None,
             monitoring: None,
-            refresh_pending: false,
+            refresh_pending: None,
             history,
             graph,
             graph_commit,
@@ -1019,7 +1020,7 @@ impl Shell {
         self.monitoring.take();
         self.stop_background_fetch();
         self.clear_review(cx);
-        self.refresh_pending = false;
+        self.refresh_pending = None;
         self.reset_comparison(cx);
         if self.active != Some(repository) {
             let next = self
@@ -1263,7 +1264,7 @@ impl Shell {
         self.session_task.take();
         self.monitoring.take();
         self.stop_background_fetch();
-        self.refresh_pending = false;
+        self.refresh_pending = None;
         self.reset_comparison(cx);
         self.changes = ChangesState::default();
         self.error = None;
@@ -1288,12 +1289,13 @@ impl Shell {
         let worker = cx.background_spawn(async move { service.set_alias(&registration, alias) });
         cx.spawn_in(window, async move |weak, cx| {
             let result = worker.await;
-            let _ = weak.update_in(cx, |shell, _, cx| {
+            let _ = weak.update_in(cx, |shell, window, cx| {
                 shell.registration_edit = false;
                 match result {
                     Ok(registration) => shell.remember_registration(registration),
                     Err(message) => shell.report_open_error(message.into(), cx),
                 }
+                shell.resume_refresh(window, cx);
                 cx.notify();
             });
         })
@@ -1341,6 +1343,7 @@ impl Shell {
                     }
                     Err(message) => shell.report_open_error(message.into(), cx),
                 }
+                shell.resume_refresh(window, cx);
                 cx.notify();
             });
         })

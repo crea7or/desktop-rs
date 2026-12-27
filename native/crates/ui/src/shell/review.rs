@@ -947,7 +947,13 @@ impl Shell {
                 conflict,
             }
         };
-        self.open_review(query, window, cx);
+        if shown.as_ref() != Some(&query) || self.diff.read(cx).needs_reload() {
+            if self.overlay.is_some() {
+                self.invalidate_worktree_review(cx);
+            } else {
+                self.open_review(query, window, cx);
+            }
+        }
     }
 
     pub(super) fn open_review(

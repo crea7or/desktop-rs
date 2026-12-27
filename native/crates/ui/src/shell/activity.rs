@@ -89,7 +89,7 @@ impl Shell {
         Activity {
             writing: self.local_task.is_some(),
             reading: self.session_task.is_some(),
-            refresh_queued: self.refresh_pending,
+            refresh_queued: self.refresh_pending.is_some(),
             folder_prompt: self.folder_prompt.is_some(),
             registration_edit: self.registration_edit,
             quitting: self.quitting,

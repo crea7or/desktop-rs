@@ -368,9 +368,7 @@ impl Shell {
             let _ = weak.update_in(cx, |shell, window, cx| {
                 shell.local_task.take();
                 shell.dialog.assisted_cancel = None;
-                if std::mem::take(&mut shell.refresh_pending) {
-                    shell.refresh(window, cx);
-                }
+                shell.resume_refresh(window, cx);
                 if cancel.is_cancelled()
                     || shell.overlay != Some(Overlay::CopilotSuggestion)
                     || shell.active != Some(repository)

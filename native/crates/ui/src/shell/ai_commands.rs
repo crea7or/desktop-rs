@@ -760,9 +760,11 @@ impl Shell {
                     };
                     shell.notice = Some(notice.into());
                 }
-                let pending = std::mem::take(&mut shell.refresh_pending);
-                if refresh_repository || pending {
+                if refresh_repository {
+                    shell.refresh_pending = None;
                     shell.refresh(window, cx);
+                } else {
+                    shell.resume_refresh(window, cx);
                 }
                 cx.notify();
             });
@@ -791,9 +793,7 @@ impl Shell {
                         .unwrap_or_else(|| "Interactive terminal opened.".into())
                         .into(),
                 );
-                if std::mem::take(&mut shell.refresh_pending) {
-                    shell.refresh(window, cx);
-                }
+                shell.resume_refresh(window, cx);
                 cx.notify();
             });
         }));

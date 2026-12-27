@@ -1,5 +1,6 @@
 use crate::{CancelToken, Registration};
 use std::{
+    collections::HashSet,
     fmt,
     path::{Path, PathBuf},
     sync::Arc,
@@ -9,6 +10,31 @@ use std::{
 pub type ChangedPaths = (Vec<Change>, Option<(u64, u64)>);
 
 pub trait RepositoryWatch: Send {}
+
+/// A watcher invalidation narrowed to worktree-relative paths when possible.
+pub enum RepositoryChange {
+    Paths(HashSet<WorktreeChangePath>),
+    Unknown,
+}
+
+#[derive(PartialEq, Eq, Hash)]
+pub struct WorktreeChangePath {
+    pub path: PathBuf,
+    /// The event can also affect files below this path, for example on a directory rename.
+    pub subtree: bool,
+}
+
+impl RepositoryChange {
+    pub fn merge(&mut self, next: Self) {
+        if let (Self::Paths(paths), Self::Paths(next)) = (&mut *self, next) {
+            paths.extend(next);
+            if paths.len() <= 1024 {
+                return;
+            }
+        }
+        *self = Self::Unknown;
+    }
+}
 
 /// Reads of repository state: registrations, status, history, diffs, worktrees and watches.
 pub trait RepositoryReads: Send + Sync {
@@ -149,7 +175,7 @@ pub trait RepositoryReads: Send + Sync {
     fn watch(
         &self,
         worktree: &Worktree,
-        invalidate: Box<dyn Fn() + Send>,
+        invalidate: Box<dyn Fn(RepositoryChange) + Send>,
     ) -> Result<Box<dyn RepositoryWatch>, crate::ServiceError>;
 
     fn history_page(

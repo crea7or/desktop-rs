@@ -5,9 +5,9 @@
 use desktop_core::{
     BranchComparison, CancelToken, Change, ChangeKind, Commit, ComparisonRange, ComparisonSide,
     DiffError, DiffQuery, DiffReview, GitPath, GraphPart, GraphTips, HistoryCursor, HistoryPage,
-    HistoryReadError, Inspection, ObjectFormat, ObjectId, Reference, Registration, RepositoryId,
-    RepositoryReads, RepositoryWatch, ServiceError, SessionOutcome, SessionService, Snapshot,
-    Status, Worktree,
+    HistoryReadError, Inspection, ObjectFormat, ObjectId, Reference, Registration,
+    RepositoryChange, RepositoryId, RepositoryReads, RepositoryWatch, ServiceError, SessionOutcome,
+    SessionService, Snapshot, Status, Worktree,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -397,7 +397,7 @@ impl RepositoryReads for DemoRepositories {
     fn watch(
         &self,
         _: &Worktree,
-        _: Box<dyn Fn() + Send>,
+        _: Box<dyn Fn(RepositoryChange) + Send>,
     ) -> Result<Box<dyn RepositoryWatch>, ServiceError> {
         Ok(Box::new(Watch))
     }
