@@ -1667,6 +1667,20 @@ impl Shell {
         );
     }
 
+    pub(super) fn preview_tracking_checkout(
+        &mut self,
+        branch: desktop_core::Reference,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let detail = format!(
+            "Create and check out a local branch tracking {} at {}.",
+            branch.name,
+            branch.object.short()
+        );
+        self.confirm_local(LocalAction::CheckoutTracking(branch), detail, window, cx);
+    }
+
     pub(super) fn preview_stash_switch(
         &mut self,
         branch: desktop_core::Reference,

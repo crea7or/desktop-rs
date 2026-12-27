@@ -1100,10 +1100,13 @@ impl LocalWrites for GitRepositories {
                 .map(|id| self.ownership.group(id))
                 .collect::<Result<Vec<_>, _>>()?;
             let mut writers = Vec::with_capacity(groups.len());
-            // Applying a reviewed suggestion can overlap a read restarted when its
-            // dialog closes. Let that read finish, then revalidate under the write lease.
-            let reviewing_write =
-                assisted || matches!(&request.action, LocalAction::ApplyConflictSuggestions(_));
+            // These confirmations can close while a background read is still running.
+            // Let that read finish, then revalidate under the write lease.
+            let reviewing_write = assisted
+                || matches!(
+                    &request.action,
+                    LocalAction::ApplyConflictSuggestions(_) | LocalAction::CheckoutTracking(_)
+                );
             let deadline =
                 reviewing_write.then(|| std::time::Instant::now() + Duration::from_secs(5));
             for group in &groups {

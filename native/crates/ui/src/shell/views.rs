@@ -1270,6 +1270,7 @@ impl Shell {
                 let remote_branch = inspection.operation.is_none()
                     && reference.name.starts_with("refs/remotes/")
                     && reference.symbolic_target.is_none();
+                let checkout_tracking = remote_branch && !dirty;
                 let publishable =
                     inspection.operation.is_none() && reference.name.starts_with("refs/tags/");
                 let expanded =
@@ -1304,10 +1305,14 @@ impl Shell {
                     ("switch-reference", index),
                     label.clone(),
                     current,
-                    switchable || current,
+                    switchable || current || checkout_tracking,
                     colors,
                     cx.listener(move |this, _, window, cx| {
-                        this.preview_switch(target.clone(), dirty, window, cx)
+                        if checkout_tracking {
+                            this.preview_tracking_checkout(target.clone(), window, cx);
+                        } else {
+                            this.preview_switch(target.clone(), dirty, window, cx);
+                        }
                     }),
                 )
                 .aria_description(description)
@@ -1318,7 +1323,7 @@ impl Shell {
                 })
                 .child(name(label.clone()))
                 .when_some(side, |row, text| row.child(detail(text)));
-                if !switchable && !current {
+                if !switchable && !current && !checkout_tracking {
                     // Disabled only for switching: keep the name readable.
                     row = row.opacity(0.8);
                 }
@@ -1519,19 +1524,14 @@ impl Shell {
                             .child(item(
                                 ("checkout-remote-branch", index),
                                 "Check out tracking branch…",
-                                !dirty,
+                                checkout_tracking,
                                 false,
                                 Box::new(move |this, window, cx| {
-                                    this.confirm_local(
-                                        LocalAction::CheckoutTracking(checkout_remote.clone()),
-                                        format!(
-                                            "Create and check out a local branch tracking {} at {}.",
-                                            checkout_remote.name,
-                                            checkout_remote.object.short()
-                                        ),
+                                    this.preview_tracking_checkout(
+                                        checkout_remote.clone(),
                                         window,
                                         cx,
-                                    )
+                                    );
                                 }),
                             ))
                             .child(item(
@@ -1559,7 +1559,9 @@ impl Shell {
                                 true,
                                 Box::new(move |this, window, cx| {
                                     this.preview_remote_ref(
-                                        desktop_core::RemoteRefEdit::DeleteBranch(delete_remote.clone()),
+                                        desktop_core::RemoteRefEdit::DeleteBranch(
+                                            delete_remote.clone(),
+                                        ),
                                         window,
                                         cx,
                                     )
