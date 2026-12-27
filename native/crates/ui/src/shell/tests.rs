@@ -96,6 +96,7 @@ async fn open_at(
                     connect_ai_cli: None,
                     run_local_tool: None,
                     launch_local_terminal: None,
+                    reveal_in_file_manager: None,
                     assisted_override: false,
                     save: Arc::new(|_| Ok(())),
                     capabilities: Capabilities::default(),

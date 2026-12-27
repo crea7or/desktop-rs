@@ -6,6 +6,29 @@ use std::{
     process::{Command, Stdio},
 };
 
+#[cfg(windows)]
+pub fn reveal_in_explorer(path: &Path) -> Result<(), String> {
+    use windows::Win32::{
+        System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize},
+        UI::Shell::{SHOpenFolderAndSelectItems, SHParseDisplayName},
+    };
+    use windows::core::HSTRING;
+
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok() }
+        .map_err(|error| format!("Could not initialize Explorer: {error}"))?;
+    let result = (|| unsafe {
+        let mut item = std::ptr::null_mut();
+        let path = HSTRING::from(dunce::simplified(path));
+        SHParseDisplayName(&path, None, &mut item, 0, None)?;
+        // With no child list, Explorer selects the absolute item in its containing folder.
+        let result = SHOpenFolderAndSelectItems(item, None, 0);
+        CoTaskMemFree(Some(item.cast()));
+        result
+    })();
+    unsafe { CoUninitialize() };
+    result.map_err(|error| format!("Could not show the file in Explorer: {error}"))
+}
+
 pub fn launch_editor(tool: &ExternalTool, worktree: &Path, target: &Path) -> io::Result<()> {
     let executable = program(&tool.program)?;
     launch(

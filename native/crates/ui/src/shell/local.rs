@@ -352,15 +352,26 @@ impl Shell {
             return;
         };
         let service = access.service.clone();
+        let reveal_file = self
+            .services
+            .reveal_in_file_manager
+            .filter(|_| reveal && path.is_some());
         let worker = cx.background_spawn(async move {
-            service.local_path(&registration, path.as_ref(), &CancelToken::default())
+            let path = service.local_path(&registration, path.as_ref(), &CancelToken::default())?;
+            if let Some(reveal_file) = reveal_file {
+                reveal_file(&path).map_err(desktop_core::ServiceError::from)?;
+                Ok(None)
+            } else {
+                Ok(Some(path))
+            }
         });
         cx.spawn_in(window, async move |weak, cx| {
             let result = worker.await;
             let _ = weak.update_in(cx, |shell, _, cx| {
                 match result {
-                    Ok(path) if reveal => cx.reveal_path(&path),
-                    Ok(path) => cx.open_with_system(&path),
+                    Ok(Some(path)) if reveal => cx.reveal_path(&path),
+                    Ok(Some(path)) => cx.open_with_system(&path),
+                    Ok(None) => {}
                     Err(message) => shell.notify_error(message),
                 }
                 cx.notify();

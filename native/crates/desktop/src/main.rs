@@ -597,6 +597,10 @@ fn run() -> Result<()> {
         }),
         #[cfg(not(windows))]
         launch_local_terminal: None,
+        #[cfg(windows)]
+        reveal_in_file_manager: Some(desktop_platform::reveal_in_explorer),
+        #[cfg(not(windows))]
+        reveal_in_file_manager: None,
         managed_copilot,
         save: Arc::new(move |preferences| {
             let result = store

@@ -221,6 +221,7 @@ pub struct ShellServices {
     pub connect_ai_cli: Option<desktop_core::ConnectAiCli>,
     pub run_local_tool: Option<desktop_core::RunLocalTool>,
     pub launch_local_terminal: Option<desktop_core::LaunchLocalTerminal>,
+    pub reveal_in_file_manager: Option<fn(&std::path::Path) -> Result<(), String>>,
     pub managed_copilot: Option<Arc<dyn desktop_core::ManagedCopilot>>,
     pub save: Arc<dyn Fn(Preferences) -> Result<()> + Send + Sync>,
     pub capabilities: Capabilities,

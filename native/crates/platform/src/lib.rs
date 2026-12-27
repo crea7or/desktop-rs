@@ -20,7 +20,7 @@ mod watch;
 use desktop_core::Activation;
 pub use launch::{launch_copilot_app, launch_editor, launch_terminal, system_curl};
 #[cfg(windows)]
-pub use launch::{launch_local_terminal, run_terminal_child};
+pub use launch::{launch_local_terminal, reveal_in_explorer, run_terminal_child};
 pub use process::{GitExecutable, NativeProcess, resolve_git, run_local_tool};
 #[cfg(windows)]
 pub use proxy::system_proxy;

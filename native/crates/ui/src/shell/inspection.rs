@@ -48,6 +48,9 @@ pub(super) struct RowMenu {
     on_disk: bool,
     /// The changed file's folders are listed beside "Ignore folder".
     folders_open: bool,
+    folder_trigger_hovered: bool,
+    folder_submenu_hovered: bool,
+    close_folders: Option<Task<()>>,
 }
 
 impl RowMenu {
@@ -717,6 +720,9 @@ impl Shell {
             // Until the disk answers.
             on_disk: true,
             folders_open: false,
+            folder_trigger_hovered: false,
+            folder_submenu_hovered: false,
+            close_folders: None,
         });
         self.open(Overlay::RowMenu, window, cx);
         cx.defer_in(window, |this, window, cx| {
@@ -1753,18 +1759,6 @@ impl Shell {
                 .row_menu
                 .as_ref()
                 .is_some_and(|menu| menu.folders_open);
-            let shell = cx.weak_entity();
-            let show = std::rc::Rc::new(move |cx: &mut App| {
-                let _ = shell.update(cx, |this, cx| {
-                    if let Some(menu) = &mut this.dialog.row_menu
-                        && !menu.folders_open
-                    {
-                        menu.folders_open = true;
-                        cx.notify();
-                    }
-                });
-            });
-            let hovered = show.clone();
             let folders = parent_folders(name)
                 .into_iter()
                 .enumerate()
@@ -1788,15 +1782,13 @@ impl Shell {
                             "Ignore folder (add to .gitignore)",
                             enabled,
                             colors,
-                            move |_, _, cx| show(cx),
+                            cx.listener(|this, _, _, cx| this.open_ignore_folders(cx)),
                         )
                         .aria_expanded(open)
                         .when(enabled, |item| {
-                            item.on_hover(move |inside, _, cx| {
-                                if *inside {
-                                    hovered(cx)
-                                }
-                            })
+                            item.on_hover(cx.listener(|this, inside, _, cx| {
+                                this.hover_ignore_folders(false, *inside, cx);
+                            }))
                         })
                         .child(octicon(Octicon::CHEVRON_RIGHT, colors.muted).size(px(12.))),
                     )
@@ -1813,6 +1805,9 @@ impl Shell {
                                             .role(Role::Menu)
                                             .aria_label("Ignore folder")
                                             .occlude()
+                                            .on_hover(cx.listener(|this, inside, _, cx| {
+                                                this.hover_ignore_folders(true, *inside, cx);
+                                            }))
                                             .min_w(px(140.))
                                             .max_w(px(360.))
                                             .p_1()
@@ -1857,6 +1852,45 @@ impl Shell {
             );
         }
         items
+    }
+
+    fn open_ignore_folders(&mut self, cx: &mut Context<Self>) {
+        if let Some(menu) = &mut self.dialog.row_menu {
+            menu.close_folders.take();
+            if !menu.folders_open {
+                menu.folders_open = true;
+                cx.notify();
+            }
+        }
+    }
+
+    fn hover_ignore_folders(&mut self, submenu: bool, inside: bool, cx: &mut Context<Self>) {
+        let Some(menu) = &mut self.dialog.row_menu else {
+            return;
+        };
+        if submenu {
+            menu.folder_submenu_hovered = inside;
+        } else {
+            menu.folder_trigger_hovered = inside;
+        }
+        if inside {
+            self.open_ignore_folders(cx);
+        } else if menu.folders_open && !menu.folder_trigger_hovered && !menu.folder_submenu_hovered
+        {
+            // Give the pointer time to cross the gap between the menu and its submenu.
+            let delay = cx
+                .background_executor()
+                .timer(std::time::Duration::from_millis(150));
+            menu.close_folders = Some(cx.spawn(async move |weak, cx| {
+                delay.await;
+                let _ = weak.update(cx, |shell, cx| {
+                    if let Some(menu) = &mut shell.dialog.row_menu {
+                        menu.folders_open = false;
+                        cx.notify();
+                    }
+                });
+            }));
+        }
     }
 
     /// Desktop's filter options button: a filter icon and a caret, with a dot while any
