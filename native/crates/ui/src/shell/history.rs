@@ -11,7 +11,7 @@ use super::inspection::{
 };
 use super::review::DiffView;
 use super::*;
-use crate::controls::status;
+use crate::controls::{status, vertical_scrollbar};
 use desktop_core::{
     BranchComparison, Commit, ComparisonRange, ComparisonSide, DiffQuery, GitPath, HistoryCursor,
     HistoryPage, HistoryReadError, Inspection,
@@ -1299,6 +1299,7 @@ impl HistoryView {
             .id("commit-list")
             .role(Role::List)
             .aria_label("Commits")
+            .relative()
             .track_focus(&self.lists.commits)
             .tab_stop(active)
             .on_key_down(cx.listener(Self::commits_key))
@@ -1585,7 +1586,8 @@ impl HistoryView {
                 .flex_1()
                 .w_full()
                 .min_h_0(),
-            );
+            )
+            .child(vertical_scrollbar(&self.lists.commit_scroll));
         div()
             .flex()
             .flex_col()
@@ -1939,6 +1941,7 @@ impl HistoryView {
             .id("commit-files")
             .role(Role::List)
             .aria_label("Changed files in selected commits")
+            .relative()
             .flex_none()
             .min_h_0()
             .min_w_0()
@@ -2020,7 +2023,11 @@ impl HistoryView {
                 .tab_stop(active)
                 .on_key_down(cx.listener(Self::history_files_key))
                 .into_any_element(),
-            });
+            })
+            .when(
+                matches!(&self.commit_paths, Some(Ok(paths)) if !paths.is_empty()),
+                |files| files.child(vertical_scrollbar(&self.lists.file_scroll)),
+            );
         let details = div()
             .flex()
             .flex_col()

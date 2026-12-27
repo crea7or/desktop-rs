@@ -12,10 +12,54 @@ use std::borrow::Cow;
 
 use crate::motion::{self, AnimationExt as _, Motion};
 use crate::typography::Typography as _;
-use gpui_component::input::{Input, InputState, Textarea, TextareaState};
+use gpui_component::{
+    input::{Input, InputState, Textarea, TextareaState},
+    scroll::{Scrollbar, ScrollbarHandle, ScrollbarMode},
+};
 
 #[path = "octicons_generated.rs"]
 mod octicons_generated;
+
+#[derive(Clone)]
+struct RightEdgeScrollbar<H>(H);
+
+impl<H: ScrollbarHandle> ScrollbarHandle for RightEdgeScrollbar<H> {
+    fn viewport_bounds(&self) -> gpui::Bounds<gpui::Pixels> {
+        let mut bounds = self.0.viewport_bounds();
+        bounds.size.width += px(2.);
+        bounds
+    }
+
+    fn offset(&self) -> gpui::Point<gpui::Pixels> {
+        self.0.offset()
+    }
+
+    fn set_offset(&self, offset: gpui::Point<gpui::Pixels>) {
+        self.0.set_offset(offset);
+    }
+
+    fn content_size(&self) -> gpui::Size<gpui::Pixels> {
+        self.0.content_size()
+    }
+
+    fn start_drag(&self) {
+        self.0.start_drag();
+    }
+
+    fn end_drag(&self) {
+        self.0.end_drag();
+    }
+}
+
+pub(crate) fn vertical_scrollbar(handle: &(impl ScrollbarHandle + Clone)) -> Div {
+    // Move the thumb horizontally without changing its top and bottom inset.
+    // Clip the shifted track where it extends past the pane.
+    div()
+        .absolute()
+        .inset_0()
+        .overflow_hidden()
+        .child(Scrollbar::vertical(&RightEdgeScrollbar(handle.clone())).mode(ScrollbarMode::Always))
+}
 
 /// Desktop's metrics, in pixels.
 pub mod metrics {

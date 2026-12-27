@@ -1,6 +1,6 @@
 use super::*;
+use crate::controls::vertical_scrollbar;
 use desktop_core::diff::Syntax;
-use gpui_component::scroll::{Scrollbar, ScrollbarMode};
 
 /// The diff options button's width; the popover's right edge lines up with its own.
 const OPTIONS_BUTTON_WIDTH: f32 = 42.;
@@ -1336,11 +1336,7 @@ impl DiffView {
                                 move |_, _, _| scroll.restore_height_hints_after_layout(),
                                 |_, _, _, _| {},
                             ))
-                            .child(
-                                Scrollbar::vertical(&*self.state.scroll)
-                                    .mode(ScrollbarMode::Always)
-                                    .viewport_from_layout(),
-                            ),
+                            .child(vertical_scrollbar(&*self.state.scroll)),
                     ),
             )
             .into_any_element()
