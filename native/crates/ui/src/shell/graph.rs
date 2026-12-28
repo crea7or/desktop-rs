@@ -8,7 +8,7 @@ mod draw;
 
 use super::inspection::navigation_row;
 use super::*;
-use crate::controls::{Octicon, metrics, octicon};
+use crate::controls::{Octicon, metrics, octicon, vertical_scrollbar};
 use desktop_core::{
     Commit, GRAPH_PAUSE, GraphLayout, GraphLine, GraphPhase, GraphRequest, GraphRow, GraphRun,
     GraphScope, GraphState, GraphTips, GraphUpdate, GraphView, Inspection, LineOrigin,
@@ -1420,6 +1420,7 @@ impl Render for GraphPane {
                         .id("graph-list")
                         .role(Role::List)
                         .aria_label("Branch graph")
+                        .relative()
                         .track_focus(&self.list)
                         .tab_stop(active)
                         .on_key_down(cx.listener(Self::list_key))
@@ -1442,7 +1443,8 @@ impl Render for GraphPane {
                             .flex_1()
                             .w_full()
                             .min_h_0(),
-                        ),
+                        )
+                        .child(vertical_scrollbar(&graph.scroll)),
                 )
             })
     }
