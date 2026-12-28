@@ -586,6 +586,16 @@ pub trait GitHubService: Send + Sync {
         cancel: &CancelToken,
     ) -> Result<GitHubCloneTarget, String>;
 
+    /// Install the public device-flow identifier for an already configured host.
+    /// Add a server explicitly entered and confirmed by the user. Never infer trust from a remote.
+    fn add_enterprise_server(&self, _origin: &str) -> Result<String, String> {
+        Err("Enterprise host setup is unavailable.".into())
+    }
+
+    fn configure_device_client(&self, _origin: &str, _id: &str) -> Result<(), String> {
+        Err("This GitHub provider does not support interactive configuration.".into())
+    }
+
     fn sign_in_available(&self, origin: &str) -> bool;
 
     fn begin_sign_in(&self, origin: &str, cancel: &CancelToken) -> Result<GitHubSignIn, String>;

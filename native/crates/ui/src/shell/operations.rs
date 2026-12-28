@@ -38,6 +38,13 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         self.open(Overlay::HistoryDestination, window, cx);
+        self.dialog.reorder_index = 0;
+        self.dialog.cherry_choice = None;
+        self.dialog.cherry_parent = None;
+        self.dialog.cherry_new = false;
+        if matches!(choice, HistoryDestination::Reorder { .. }) {
+            window.focus(&self.overlay_focus, cx);
+        }
         self.dialog.history_destination = Some(choice);
         cx.notify();
     }
@@ -58,90 +65,152 @@ impl Shell {
     ) -> gpui::AnyElement {
         let panel = div().flex().flex_col().gap_2();
         match self.dialog.history_destination.as_ref() {
-            Some(HistoryDestination::CherryPick { base, .. }) => {
-                let name = self.search.read(cx).value().trim().to_owned();
+            Some(HistoryDestination::CherryPick { base, commits }) => {
+                let new = self.dialog.cherry_new;
+                let query = self.search.read(cx).value().trim().to_lowercase();
+                let default = self.update_target();
+                let current = self.inspection().and_then(|i| i.status.branch.as_deref());
                 let mut panel = panel
-                    .child(text!("Choose a local branch, or enter a new branch name and choose its starting point.")).child(crate::controls::field("New cherry-pick branch name", colors).child(crate::controls::text_input(&self.search, colors).aria_label("New cherry-pick branch name")));
-                if let Some(base) = base.as_ref().filter(|_| !name.is_empty()) {
-                    let base = base.clone();
-                    panel = panel.child(button(
-                        "new-pick-from-parent",
-                        format!("Create from parent {}", base.short()),
+                    .child(text!(format!(
+                        "Cherry-pick {} commit{}",
+                        commits.len(),
+                        if commits.len() == 1 { "" } else { "s" }
+                    )))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(div().flex_1().child(
+                                crate::controls::text_input(&self.search, colors).aria_label(
+                                    if new {
+                                        "New branch name"
+                                    } else {
+                                        "Filter branches"
+                                    },
+                                ),
+                            ))
+                            .child(button(
+                                "pick-new-branch",
+                                if new { "Existing branch" } else { "New branch" },
+                                true,
+                                colors,
+                                cx.listener(|this, _, window, cx| {
+                                    this.dialog.cherry_new = !this.dialog.cherry_new;
+                                    this.dialog.cherry_choice = None;
+                                    this.dialog.cherry_parent = None;
+                                    this.search.update(cx, |input, cx| {
+                                        input.set_placeholder(
+                                            if this.dialog.cherry_new {
+                                                "New branch name"
+                                            } else {
+                                                "Filter branches"
+                                            },
+                                            window,
+                                            cx,
+                                        );
+                                        input.set_value("", window, cx);
+                                    });
+                                    cx.notify();
+                                }),
+                            )),
+                    );
+                if new && let Some(parent) = base.clone() {
+                    panel = panel.child(crate::controls::radio(
+                        "pick-parent",
+                        format!("Start at parent {}", parent.short()),
+                        self.dialog.cherry_parent.is_some(),
                         true,
                         colors,
-                        cx.listener(move |this, _, window, cx| {
-                            this.choose_cherry_pick_destination(
-                                None,
-                                Some(base.clone()),
-                                window,
-                                cx,
-                            )
+                        cx.listener(move |this, _, _, cx| {
+                            this.dialog.cherry_parent = Some(parent.clone());
+                            this.dialog.cherry_choice = None;
+                            cx.notify();
                         }),
                     ));
                 }
-                let references = self
-                    .inspection()
-                    .into_iter()
-                    .flat_map(|inspection| &inspection.refs);
-                let branches = references.filter_map(|reference| {
-                    let branch = reference.name.strip_prefix("refs/heads/")?;
-                    let active = self
+                for (group, title) in [
+                    (0, "Default branch"),
+                    (1, "Recent branches"),
+                    (2, "Other branches"),
+                ] {
+                    let mut heading = false;
+                    for (index, reference) in self
                         .inspection()
-                        .and_then(|inspection| inspection.status.branch.as_deref())
-                        == Some(branch);
-                    let label = if !name.is_empty() {
-                        format!("Create from {branch}")
-                    } else if active {
-                        format!("{branch} (current)")
-                    } else {
-                        branch.to_owned()
-                    };
-                    let enabled = !name.is_empty() || active || reference.worktree.is_none();
-                    Some((reference.clone(), label, enabled))
-                });
-                panel
-                    .children(
-                        branches
-                            .enumerate()
-                            .map(|(index, (reference, label, enabled))| {
-                                button(
-                                    ("cherry-pick-destination", index),
-                                    label,
-                                    enabled,
-                                    colors,
-                                    cx.listener(move |this, _, window, cx| {
-                                        this.choose_cherry_pick_destination(
-                                            Some(reference.clone()),
-                                            None,
-                                            window,
-                                            cx,
-                                        )
-                                    }),
-                                )
+                        .into_iter()
+                        .flat_map(|i| i.refs.iter())
+                        .enumerate()
+                    {
+                        let Some(name) = reference.name.strip_prefix("refs/heads/") else {
+                            continue;
+                        };
+                        let section = if default.as_ref() == Some(reference) {
+                            0
+                        } else if self
+                            .inspection()
+                            .is_some_and(|i| i.recent_branches.contains(&reference.name))
+                        {
+                            1
+                        } else {
+                            2
+                        };
+                        if group != section || (!new && !name.to_lowercase().contains(&query)) {
+                            continue;
+                        }
+                        if !heading {
+                            panel = panel.child(div().type_strong().child(text!(title)));
+                            heading = true;
+                        }
+                        let selected = self.dialog.cherry_choice.as_ref() == Some(reference);
+                        let enabled =
+                            new || (Some(name) != current && reference.worktree.is_none());
+                        let label = if Some(name) == current {
+                            format!("{name} (current)")
+                        } else {
+                            name.to_owned()
+                        };
+                        let target = reference.clone();
+                        panel = panel.child(crate::controls::radio(
+                            ("cherry-pick-destination", index),
+                            label,
+                            selected,
+                            enabled,
+                            colors,
+                            cx.listener(move |this, _, _, cx| {
+                                this.dialog.cherry_parent = None;
+                                this.dialog.cherry_choice = Some(target.clone());
+                                cx.notify();
                             }),
-                    )
-                    .into_any_element()
+                        ));
+                    }
+                }
+                panel.into_any_element()
             }
             Some(HistoryDestination::Reorder { commits, targets }) => {
-                let commits = commits.clone();
-                panel.child(text!("Git replays commits from oldest to newest. Choose where the selected commits should be replayed."))
-                    .child(button("reorder-to-tip", "Move to branch tip", true, colors,
-                        cx.listener({
-                            let commits = commits.clone();
-                            move |this, _, window, cx| {
-                                this.dismiss(window, cx);
-                                this.preview_history_edit(HistoryEdit::Reorder { commits: commits.clone(), before: None }, window, cx);
-                            }
-                        })))
-                    .children(targets.iter().enumerate().map(|(index, (target, summary))| {
-                        let commits = commits.clone();
-                        let target = target.clone();
-                        button(("reorder-before", index), format!("Before {} · {summary}", target.short()), true, colors,
-                            cx.listener(move |this, _, window, cx| {
-                                this.dismiss(window, cx);
-                                this.preview_history_edit(HistoryEdit::Reorder { commits: commits.clone(), before: Some(target.clone()) }, window, cx);
-                            }))
-                    })).into_any_element()
+                let index = self.dialog.reorder_index.min(targets.len());
+                let destination = if index == 0 {
+                    "branch tip".to_owned()
+                } else {
+                    format!("before {}", targets[index - 1].0.short())
+                };
+                let start = index.saturating_sub(4);
+                panel.flex_1().min_h_0()
+                    .child(div().type_strong().child(text!("Reorder commits")))
+                    .child(text!(format!("Move {} commit(s) {destination}. Use ↑ and ↓ to choose a position, Enter to review or Escape to cancel.",commits.len())))
+                    .child(div().id("reorder-targets").flex_1().min_h_0().scroll_y().children(
+                        std::iter::once("Move to branch tip".to_owned()).chain(targets.iter().map(|(id,summary)|format!("{} · {summary}",id.short())))
+                            .enumerate().skip(start).map(|(row,label)|{
+                                div().id(("reorder-before",row)).role(Role::Button).aria_label(format!("Move before {label}"))
+                                    .p_2().overflow_hidden().text_ellipsis().whitespace_nowrap()
+                                    .when(index==row,|item|item.border_t_2().border_color(colors.accent).bg(colors.hover))
+                                    .on_click(cx.listener(move|this,_,window,cx|{
+                                        this.dialog.reorder_index=row;
+                                        window.focus(&this.overlay_focus,cx);
+                                        cx.notify();
+                                    })).child(text!(label))
+                            })
+                    ))
+                    .child(button("reorder-review","Review",true,colors,cx.listener(|this,_,window,cx|this.apply_history_destination(window,cx))))
+                    .into_any_element()
             }
             Some(HistoryDestination::PullRebase {
                 repository,
@@ -236,6 +305,36 @@ impl Shell {
         (ordered.len() == commits.len()).then_some(ordered)
     }
 
+    pub(super) fn apply_history_destination(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match self.dialog.history_destination.as_ref() {
+            Some(HistoryDestination::CherryPick { .. }) => self.choose_cherry_pick_destination(
+                self.dialog.cherry_choice.clone(),
+                self.dialog.cherry_parent.clone(),
+                window,
+                cx,
+            ),
+            Some(HistoryDestination::Reorder { commits, targets }) => {
+                let before = self
+                    .dialog
+                    .reorder_index
+                    .checked_sub(1)
+                    .and_then(|index| targets.get(index))
+                    .map(|target| target.0.clone());
+                let edit = HistoryEdit::Reorder {
+                    commits: commits.clone(),
+                    before,
+                };
+                self.dismiss(window, cx);
+                self.preview_history_edit(edit, window, cx);
+            }
+            _ => {}
+        }
+    }
+
     fn choose_cherry_pick_destination(
         &mut self,
         reference: Option<Reference>,
@@ -252,7 +351,7 @@ impl Shell {
             return;
         }
         let name = self.search.read(cx).value().trim().to_owned();
-        let destination = if name.is_empty() {
+        let destination = if !self.dialog.cherry_new {
             reference.map(CherryPickDestination::Existing)
         } else {
             base.or_else(|| reference.map(|reference| reference.object))
@@ -336,6 +435,8 @@ impl Shell {
         let Some(registration) = registration else {
             return;
         };
+        let reviewed_head = head.clone();
+        let rebase = self.overlay == Some(Overlay::RebaseBranches);
         let range = desktop_core::ComparisonRange {
             head,
             branch: name.into(),
@@ -346,7 +447,16 @@ impl Shell {
         let worker = cx.background_spawn(async move {
             service
                 .compare(&registration, &range, &worker_cancel)
-                .map(|result| (result.ahead.0, result.behind.0))
+                .map(|result| {
+                    let conflicts = if result.ahead.0 > 0 && result.behind.0 > 0 {
+                        service
+                            .merge_conflicts(rebase, &registration, &range, &worker_cancel)
+                            .ok()
+                    } else {
+                        Some(Vec::new())
+                    };
+                    (result.ahead.0, result.behind.0, conflicts)
+                })
                 .map_err(|error| match error {
                     desktop_core::HistoryReadError::Failed(message) => message,
                     desktop_core::HistoryReadError::Stale => {
@@ -368,6 +478,8 @@ impl Shell {
             });
         });
         self.dialog.merge_choice = Some(MergeChoice {
+            head: reviewed_head,
+            base: reference.object,
             name: name.to_owned(),
             counts: None,
             task: Some((task, cancel)),
@@ -598,8 +710,25 @@ impl Shell {
         cx.notify();
     }
 
+    pub(super) fn merge_preview_clean(&self) -> bool {
+        self.dialog.merge_choice.as_ref().is_some_and(
+            |choice| matches!(&choice.counts,Some(Ok((_,_,Some(paths)))) if paths.is_empty()),
+        )
+    }
+
     pub(super) fn merge_choice_status(&self, overlay: Overlay) -> Option<(String, bool)> {
         let choice = self.dialog.merge_choice.as_ref()?;
+        if !self.inspection().is_some_and(|i| {
+            i.status.head.as_ref() == Some(&choice.head)
+                && i.refs
+                    .iter()
+                    .any(|r| r.name == choice.name && r.object == choice.base)
+        }) {
+            return Some((
+                "The selected branch or HEAD changed. Reopen the picker.".into(),
+                false,
+            ));
+        }
         let current = self.current_branch_label();
         let branch = choice
             .name
@@ -617,14 +746,25 @@ impl Shell {
                 false,
             ),
             Some(Err(message)) => (message.clone(), false),
-            Some(Ok((ahead, behind))) if rebase && *behind > 0 && *ahead > 0 => (
+            Some(Ok((_,0,_)))=>(format!("{current} is already up to date with {branch}"),false),
+            Some(Ok((0,behind,_))) if rebase && *behind>0=>(format!("Fast-forward {current} to {branch} without rewriting commits."),true),
+            Some(Ok((ahead,_,_))) if rebase && *ahead>0 && self.inspection().is_some_and(|i|i.status.upstream.is_some())=>
+                ("Rebasing this tracked branch could rewrite published commits. Choose Merge instead.".into(),false),
+            Some(Ok((_,_,Some(paths)))) if !paths.is_empty()=>{
+                let count=paths.len();
+                let shown=paths.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
+                let verb=if rebase{"Possible rebase conflicts"}else{"Merge conflicts"};
+                (format!("{verb} in {count} {} ({shown}). Resolve in Changes or abort.",if count==1{"file"}else{"files"}),true)
+            }
+            Some(Ok((_,_,None)))=>("Could not predict conflicts. Review the operation before continuing.".into(),true),
+            Some(Ok((ahead, behind,_))) if rebase && *behind > 0 && *ahead > 0 => (
                 format!(
                     "This will update {current} by applying its {ahead} {} on top of {branch}",
                     plural(*ahead)
                 ),
                 true,
             ),
-            Some(Ok((_, behind))) if !rebase && *behind > 0 => (
+            Some(Ok((_, behind,_))) if !rebase && *behind > 0 => (
                 format!(
                     "This will merge {behind} {} from {branch} into {current}",
                     plural(*behind)
@@ -678,9 +818,12 @@ impl Shell {
         else {
             return;
         };
+        let fast_forward = self.dialog.merge_choice.as_ref().is_some_and(|choice| {
+            choice.name == name && matches!(choice.counts, Some(Ok((0, _, _))))
+        });
         self.dismiss(window, cx);
         self.queue_operation_review(
-            if rebase {
+            if rebase && !fast_forward {
                 Review::Rebase(source)
             } else {
                 Review::Start(source, squash)
@@ -932,9 +1075,13 @@ impl Shell {
     }
 }
 
+type MergePreview = Result<(u64, u64, Option<Vec<String>>), String>;
+
 pub(super) struct MergeChoice {
+    head: ObjectId,
+    base: ObjectId,
     pub name: String,
     /// Commits the current branch has that the chosen one lacks, and the reverse.
-    pub counts: Option<Result<(u64, u64), String>>,
+    pub counts: Option<MergePreview>,
     task: Option<(Task<()>, CancelToken)>,
 }

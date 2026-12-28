@@ -36,6 +36,7 @@ pub struct GitHub {
     reruns: Mutex<HashMap<desktop_core::GitHubCheckTarget, std::time::Instant>>,
     approvals: Mutex<HashMap<(GitHubRepository, u64, u64), std::time::Instant>>,
     client_ids: HashMap<String, String>,
+    configured_clients: Mutex<HashMap<String, Option<String>>>,
     rate_limits: Mutex<HashMap<(String, Option<u64>), std::time::Instant>>,
     vault: Option<std::sync::Arc<dyn GitHubVault>>,
 }
@@ -47,7 +48,7 @@ struct Cached {
 
 impl GitHub {
     pub fn new(curl: Curl, enterprise: &[String]) -> Self {
-        Self {
+        let mut service = Self {
             curl,
             enterprise: enterprise
                 .iter()
@@ -62,9 +63,18 @@ impl GitHub {
             reruns: Mutex::default(),
             approvals: Mutex::default(),
             client_ids: HashMap::new(),
+            configured_clients: Mutex::default(),
             rate_limits: Mutex::default(),
             vault: None,
-        }
+        };
+        service.configured_clients = Mutex::new(
+            service
+                .origins()
+                .into_iter()
+                .map(|origin| (origin, None))
+                .collect(),
+        );
+        service
     }
 
     pub fn enable_vault(&mut self, vault: std::sync::Arc<dyn GitHubVault>) -> Result<(), String> {
@@ -87,8 +97,14 @@ impl GitHub {
 
     fn web(&self, origin: &str) -> Option<Url> {
         let url = Url::parse(origin).ok()?;
-        (web_url(&url) && url.path() == "/" && (cloud(&url) || self.enterprise.contains(&url)))
-            .then_some(url)
+        (web_url(&url)
+            && url.path() == "/"
+            && (cloud(&url)
+                || self.enterprise.contains(&url)
+                || self.configured_clients.lock().is_ok_and(|clients| {
+                    clients.contains_key(&url.origin().ascii_serialization())
+                })))
+        .then_some(url)
     }
 
     fn api(&self, repository: &GitHubRepository, suffix: &[&str]) -> Result<Url, String> {
@@ -427,6 +443,9 @@ impl GitHubService for GitHub {
                 .iter()
                 .map(|url| url.origin().ascii_serialization()),
         );
+        if let Ok(clients) = self.configured_clients.lock() {
+            origins.extend(clients.keys().cloned());
+        }
         origins.sort();
         origins.dedup();
         origins
@@ -848,6 +867,55 @@ impl GitHubService for GitHub {
             })
             .filter(|target| seen.insert(target.repository.clone()))
             .collect())
+    }
+
+    fn add_enterprise_server(&self, value: &str) -> Result<String, String> {
+        let error = "Enter the HTTPS origin of your GitHub Enterprise server without a path, credentials, query or fragment.";
+        let url = Url::parse(value).map_err(|_| error)?;
+        if !web_url(&url)
+            || url.path() != "/"
+            || cloud(&url)
+            || url.host_str() == Some("api.github.com")
+            || value.trim_end_matches('/') != url.origin().ascii_serialization()
+        {
+            return Err(error.into());
+        }
+        let origin = url.origin().ascii_serialization();
+        self.configured_clients
+            .lock()
+            .map_err(|_| "Host settings unavailable.")?
+            .entry(origin.clone())
+            .or_default();
+        Ok(origin)
+    }
+
+    fn configure_device_client(&self, origin: &str, id: &str) -> Result<(), String> {
+        // Public OAuth and GitHub App client IDs have this shape. Do not accept
+        // tokens, secrets, URLs or arbitrary configuration in this field.
+        if id.len() != 20
+            || !id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        {
+            return Err(
+                "Enter the 20-character public client ID from your GitHub app settings.".into(),
+            );
+        }
+        if self.has_sign_in(origin) {
+            return Err("This host is already configured.".into());
+        }
+        let mut clients = self
+            .configured_clients
+            .lock()
+            .map_err(|_| "Host settings unavailable.")?;
+        let slot = clients
+            .get_mut(origin)
+            .ok_or("Choose a configured GitHub host.")?;
+        if slot.is_some() {
+            return Err("This host is already configured.".into());
+        }
+        *slot = Some(id.to_owned());
+        Ok(())
     }
 
     fn sign_in_available(&self, origin: &str) -> bool {

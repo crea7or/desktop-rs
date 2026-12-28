@@ -121,6 +121,8 @@ pub enum Key {
     TimeFormat,
     NumberFormat,
     CommitLength,
+    EnableNotifications,
+    BackgroundFetch,
     Spellcheck,
     RepositoryIndicators,
     AuthorAvatars,
@@ -180,7 +182,7 @@ impl Setting {
 
 impl Key {
     /// Every setting, in the order Preferences lists them.
-    pub const ALL: [Self; 37] = [
+    pub const ALL: [Self; 39] = [
         Self::Theme,
         // Desktop's Prompts order (`app/src/ui/preferences/prompts.tsx`).
         Self::PromptRemove,
@@ -202,7 +204,9 @@ impl Key {
         Self::AbsoluteDates,
         Self::TabSize,
         Self::UnderlineLinks,
+        Self::EnableNotifications,
         Self::CommitLength,
+        Self::BackgroundFetch,
         Self::Spellcheck,
         Self::RepositoryIndicators,
         Self::AuthorAvatars,
@@ -342,12 +346,26 @@ impl Key {
                 None,
                 Toggle(true),
             ),
+            EnableNotifications => (
+                "Enable notifications",
+                Notifications,
+                Scope::Profile,
+                None,
+                Toggle(true),
+            ),
             CommitLength => (
                 "Show commit length warning",
                 Prompts,
                 Scope::Profile,
                 None,
-                Toggle(false),
+                Toggle(true),
+            ),
+            BackgroundFetch => (
+                "Allow background fetching for enabled repositories",
+                Advanced,
+                Scope::Profile,
+                None,
+                Toggle(true),
             ),
             Spellcheck => (
                 "Check spelling",
@@ -499,11 +517,41 @@ pub enum Onboarding {
     Ready,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HookShell {
+    #[default]
+    GitBash,
+    PowerShell,
+    PowerShellCore,
+    CommandPrompt,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HookSettings {
+    pub enabled: bool,
+    pub shell: HookShell,
+    pub cache: bool,
+}
+
+impl Default for HookSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            shell: HookShell::GitBash,
+            cache: true,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
+    pub hooks: HookSettings,
     overrides: BTreeMap<Key, Value>,
     pub window: Option<crate::Rect>,
+    pub clone_url_tab: bool,
+    pub device_clients: BTreeMap<String, String>,
     /// The width chosen for the sidebar. A small window shows it narrower.
     pub sidebar: i32,
     /// The width chosen for a commit's changed files, likewise.
@@ -530,8 +578,11 @@ impl Default for Preferences {
         Self {
             overrides: BTreeMap::new(),
             window: None,
-            sidebar: 260,
-            commit_files: 300,
+            clone_url_tab: false,
+            device_clients: BTreeMap::new(),
+            hooks: HookSettings::default(),
+            sidebar: 250,
+            commit_files: 250,
             onboarding: Onboarding::Welcome,
             telemetry_opt_in: None,
             tutorial_step: 0,

@@ -298,7 +298,7 @@ impl DiffView {
             .role(Role::Dialog)
             .aria_label("Diff Options")
             .occlude()
-            .w(px(320.))
+            .w(px(if self.state.line_options { 320. } else { 250. }))
             .p_3()
             .flex()
             .flex_col()
@@ -390,17 +390,33 @@ impl DiffView {
                         }),
                     ),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .pt_2()
-                    .border_t_1()
-                    .border_color(colors.border)
-                    .child(legend("Lines"))
-                    .child(controls),
-            )
+            .child(crate::controls::link_button(
+                "toggle-line-options",
+                if self.state.line_options {
+                    "Hide line options"
+                } else {
+                    "More line options…"
+                },
+                true,
+                colors,
+                cx.listener(|this, _, _, cx| {
+                    this.state.line_options = !this.state.line_options;
+                    cx.notify();
+                }),
+            ))
+            .when(self.state.line_options, |body| {
+                body.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(colors.border)
+                        .child(legend("Lines"))
+                        .child(controls),
+                )
+            })
             .into_any_element()
     }
 
@@ -700,7 +716,7 @@ impl DiffView {
         // Two 50px line-number columns, or one per side in split view, after Desktop's
         // hunk handle when lines can be chosen.
         let handle_width: f32 = if eligible { 20. } else { 0. };
-        let gutter_width: f32 = handle_width + if mode.split { 50. } else { 100. };
+        let gutter_width: f32 = handle_width + if mode.split { 40. } else { 80. };
         let runs = Arc::clone(&self.state.runs);
         let run_totals = Arc::clone(&self.state.run_totals);
         let rows = Arc::clone(&self.state.rows);
@@ -1094,7 +1110,7 @@ impl DiffView {
                                                         // a check before its numbers.
                                                         let gutter = |number: String, selected: bool, check: bool| {
                                                             div()
-                                                                .w(px(50.))
+                                                                .w(px(40.))
                                                                 .flex()
                                                                 .items_start()
                                                                 .justify_end()

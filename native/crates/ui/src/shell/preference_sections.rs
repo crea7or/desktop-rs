@@ -2,84 +2,14 @@
 //! (`app/src/ui/preferences/accounts.tsx`) and Git (`git.tsx`) tabs.
 
 use super::*;
-use crate::controls::button;
 
 impl Shell {
-    fn preference_group(
-        title: &'static str,
-        description: &'static str,
-        colors: Palette,
-    ) -> gpui::Stateful<gpui::Div> {
-        // Each group needs its own id: their text nodes would otherwise share one.
-        div()
-            .id(title)
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(div().type_strong().child(text!(title)))
-            .child(div().text_color(colors.muted).child(text!(description)))
-    }
-
-    /// Desktop's Accounts tab: GitHub.com and GitHub Enterprise. Accounts are managed per
-    /// repository host here, so the GitHub.com controls appear once a GitHub repository is open.
     pub(super) fn accounts_preferences(
         &self,
         colors: Palette,
         cx: &Context<Self>,
     ) -> gpui::AnyElement {
-        let github = Self::preference_group(
-            "GitHub.com",
-            "Sign in to your GitHub.com account to access your repositories.",
-            colors,
-        );
-        let github = match &self.dialog.github {
-            Some(state) if self.services.github.is_some() => {
-                github.child(self.github_account_view(state.account_origin(), state, colors, cx))
-            }
-            _ => github.child(
-                div()
-                    .text_color(colors.muted)
-                    .type_small()
-                    .child(text!("Open a repository hosted on GitHub.com to sign in.")),
-            ),
-        };
-        div()
-            .flex()
-            .flex_col()
-            .gap_4()
-            .child(github)
-            .child(Self::preference_group(
-                "GitHub Enterprise",
-                "If you have a GitHub Enterprise or AE account at work, sign in to it to get access to your repositories. Enterprise sign-in isn't available in this preview.",
-                colors,
-            ))
-            .into_any_element()
-    }
-
-    /// Desktop's Git tab: the author name and email used for commits. The port keeps the
-    /// identity per repository, so the tab opens the active repository's identity dialog.
-    pub(super) fn git_preferences(&self, colors: Palette, cx: &Context<Self>) -> gpui::AnyElement {
-        Self::preference_group(
-            "Author",
-            "The name and email Git records on your commits.",
-            colors,
-        )
-        .child(div().flex().child(button(
-            "pref-git-identity",
-            "Edit commit identity…",
-            self.active.is_some(),
-            colors,
-            cx.listener(|shell, _, window, cx| shell.open_commit_identity(window, cx)),
-        )))
-        .when(self.active.is_none(), |group| {
-            group.child(
-                div()
-                    .text_color(colors.muted)
-                    .type_small()
-                    .child(text!("Open a repository to edit its commit identity.")),
-            )
-        })
-        .into_any_element()
+        self.account_picker(false, colors, cx)
     }
 }
 
@@ -111,7 +41,16 @@ impl Shell {
                 div()
                     .id("about-version")
                     .text_color(colors.muted)
-                    .child(text!(format!("Version {}", env!("CARGO_PKG_VERSION")))),
+                    .child(text!(format!(
+                        "Version {} · {} · {}",
+                        env!("CARGO_PKG_VERSION"),
+                        std::env::consts::ARCH,
+                        if cfg!(debug_assertions) {
+                            "Debug"
+                        } else {
+                            "Release"
+                        }
+                    ))),
             )
             .child(
                 div()
@@ -123,11 +62,31 @@ impl Shell {
                 div()
                     .flex()
                     .gap_3()
+                    .child(link(
+                        "about-notices",
+                        "Third-party notices",
+                        "https://github.com/crea7or/desktop-rs/blob/HEAD/native/THIRD-PARTY.md",
+                    ))
+                    .child(link(
+                        "about-releases",
+                        "Release notes",
+                        "https://github.com/crea7or/desktop-rs/releases",
+                    ))
+                    .child(link(
+                        "about-update",
+                        "Check for updates",
+                        "https://github.com/crea7or/desktop-rs/releases/latest",
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_3()
                     // The port's own repository first, then the application it ports.
                     .child(link(
                         "about-port",
                         "Desktop Native on GitHub",
-                        "https://github.com/crea7or/desktop_rs",
+                        "https://github.com/crea7or/desktop-rs",
                     ))
                     .child(link(
                         "about-upstream",

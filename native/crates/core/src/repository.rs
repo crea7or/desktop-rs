@@ -38,6 +38,10 @@ impl RepositoryChange {
 
 /// Reads of repository state: registrations, status, history, diffs, worktrees and watches.
 pub trait RepositoryReads: Send + Sync {
+    fn initial_branch(&self, _cancel: &CancelToken) -> Result<String, crate::ServiceError> {
+        Ok("main".into())
+    }
+
     /// What the repository list shows for a repository that is not open: its origin and the
     /// indicators. Reads local state only.
     fn summary(
@@ -61,6 +65,16 @@ pub trait RepositoryReads: Send + Sync {
     }
 
     /// The global author identity (`user.name`, `user.email`); unset values are empty.
+    fn local_author(
+        &self,
+        _registration: &Registration,
+        _cancel: &CancelToken,
+    ) -> Result<[Option<String>; 2], crate::ServiceError> {
+        Err(crate::ServiceError::unavailable(
+            "Local Git configuration is unavailable.",
+        ))
+    }
+
     fn global_identity(
         &self,
         _cancel: &CancelToken,
@@ -172,6 +186,15 @@ pub trait RepositoryReads: Send + Sync {
             .map(|changes| (changes, None))
     }
 
+    /// Filter a coalesced watcher batch before scheduling a repository refresh.
+    fn filter_watched_changes(
+        &self,
+        _worktree: &Worktree,
+        change: RepositoryChange,
+    ) -> Option<RepositoryChange> {
+        Some(change)
+    }
+
     fn watch(
         &self,
         worktree: &Worktree,
@@ -184,6 +207,18 @@ pub trait RepositoryReads: Send + Sync {
         cursor: &HistoryCursor,
         cancel: &CancelToken,
     ) -> Result<HistoryPage, HistoryReadError>;
+
+    fn merge_conflicts(
+        &self,
+        _rebase: bool,
+        _registration: &Registration,
+        _range: &ComparisonRange,
+        _cancel: &CancelToken,
+    ) -> Result<Vec<String>, HistoryReadError> {
+        Err(HistoryReadError::Failed(
+            "Conflict prediction unavailable".into(),
+        ))
+    }
 
     fn compare(
         &self,
@@ -204,6 +239,16 @@ pub trait RepositoryReads: Send + Sync {
 
 /// Local writes, the reviews that precede them, and local tools.
 pub trait LocalWrites: Send + Sync {
+    fn set_initial_branch(
+        &self,
+        _name: &str,
+        _cancel: &CancelToken,
+    ) -> Result<(), crate::ServiceError> {
+        Err(crate::ServiceError::unavailable(
+            "Global Git settings are unavailable.",
+        ))
+    }
+
     /// Saves the global author identity, as Desktop's Configure Git step does.
     fn set_global_identity(
         &self,
@@ -1504,6 +1549,7 @@ pub struct WorktreeEntry {
 }
 
 pub struct CreateWorktree {
+    pub existing: Option<Reference>,
     pub path: PathBuf,
     pub branch: String,
     pub base: ObjectId,

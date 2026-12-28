@@ -24,12 +24,15 @@ mod tests;
 mod activity;
 mod ai_commands;
 mod app_menu;
+mod branch_commands;
+use branch_commands::BranchCommand;
 mod assisted;
 mod check_notifications;
 mod commit_form;
 mod copilot_settings;
 mod credentials;
 mod dialog;
+mod git_options;
 mod github;
 mod graph;
 mod history;
@@ -40,6 +43,7 @@ mod local;
 mod operations;
 mod preference_sections;
 mod push_recovery;
+mod reference_dialog;
 mod refresh;
 mod remotes;
 mod repository_actions;
@@ -73,6 +77,19 @@ actions!(
         ShowChanges,
         ShowHistory,
         ShowGraph,
+        WorktreesList,
+        GoSummary,
+        ShowStashes,
+        ToggleFileFilter,
+        FullScreen,
+        ResetScale,
+        LargerScale,
+        SmallerScale,
+        ExpandPane,
+        ContractPane,
+        NewTree,
+        NewIssue,
+        RemoveRepo,
         FindDiff,
         Refresh,
         SubmitDraft,
@@ -86,9 +103,24 @@ actions!(
         Pull,
         Fetch,
         ShowInFileManager,
+        OpenWith,
         OpenInEditor,
         OpenInTerminal,
         ViewOnGitHub,
+        BranchNew,
+        BranchRename,
+        BranchDelete,
+        BranchDiscard,
+        BranchStash,
+        BranchUpdate,
+        BranchCompare,
+        BranchMerge,
+        BranchSquash,
+        BranchRebase,
+        BranchCompareWeb,
+        BranchViewWeb,
+        BranchPreview,
+        BranchCreatePull,
     ]
 );
 
@@ -140,6 +172,7 @@ enum Overlay {
     ChangeListOptions,
     RowMenu,
     ForgetMissing,
+    OpenWith,
     ForgetLocal,
     RepositoryAlias,
     Preferences,
@@ -157,7 +190,13 @@ enum Overlay {
     PendingTags,
     RemoteEditor,
     Recovery,
+    ConflictList,
+    AuthorCard,
     CommitIdentity,
+    CreateTag,
+    CreateBranch,
+    RenameBranch,
+    AddLocal,
     CreateLocal,
     CloneLocal,
     Credentials,
@@ -173,6 +212,7 @@ impl Overlay {
             self,
             Self::Menu
                 | Self::Repositories
+                | Self::CompareBranches
                 | Self::Worktrees
                 | Self::Branches
                 | Self::PullRequests
@@ -211,7 +251,10 @@ enum RepositoryFolder {
 /// Receives the startup timeline's UI steps by name.
 pub type StartupSink = Box<dyn Fn(&str)>;
 
+type RevealPath = fn(&std::path::Path) -> Result<(), String>;
+
 pub struct ShellServices {
+    pub diagnostics: Option<std::path::PathBuf>,
     pub sessions: Arc<dyn SessionService>,
     pub repositories: RepositoryAccess,
     pub github: Option<Arc<dyn desktop_core::GitHubService>>,
@@ -222,7 +265,7 @@ pub struct ShellServices {
     pub connect_ai_cli: Option<desktop_core::ConnectAiCli>,
     pub run_local_tool: Option<desktop_core::RunLocalTool>,
     pub launch_local_terminal: Option<desktop_core::LaunchLocalTerminal>,
-    pub reveal_in_file_manager: Option<fn(&std::path::Path) -> Result<(), String>>,
+    pub reveal_in_file_manager: Option<RevealPath>,
     pub managed_copilot: Option<Arc<dyn desktop_core::ManagedCopilot>>,
     pub save: Arc<dyn Fn(Preferences) -> Result<()> + Send + Sync>,
     pub capabilities: Capabilities,
@@ -249,8 +292,10 @@ struct CommitDraft {
     summary_placeholder: SharedString,
     description: Entity<TextareaState>,
     coauthors: Entity<InputState>,
+    bypass_hooks: bool,
     sign_off: bool,
     amend: bool,
+    before_amend: Option<(ObjectId, Box<CommitDraft>)>,
     allow_empty: bool,
     show_coauthors: bool,
     _summary_subscription: Subscription,
@@ -271,8 +316,10 @@ impl CommitDraft {
             summary_placeholder: SUMMARY_PLACEHOLDER.into(),
             description,
             coauthors: cx.new(|cx| InputState::new(window, cx).placeholder("Name <email>, …")),
+            bypass_hooks: false,
             sign_off: false,
             amend: false,
+            before_amend: None,
             allow_empty: false,
             show_coauthors: false,
             _summary_subscription: subscription,
@@ -391,6 +438,8 @@ pub struct Shell {
     graph: Entity<graph::GraphPane>,
     /// The details of the commit selected in the graph, shown as History shows them.
     graph_commit: Entity<history::HistoryView>,
+    scale: i32,
+    filter_visible: bool,
     changes_filter: Entity<InputState>,
     changes: ChangesState,
     inactive_changes: HashMap<RepositoryId, ChangesState>,
@@ -463,6 +512,19 @@ pub fn bindings(cx: &mut App) {
         KeyBinding::new(changes, ShowChanges, Some("DesktopNative")),
         KeyBinding::new(history, ShowHistory, Some("DesktopNative")),
         KeyBinding::new(primary!("3"), ShowGraph, Some("DesktopNative")),
+        KeyBinding::new("ctrl-alt-w", WorktreesList, Some("DesktopNative")),
+        KeyBinding::new("ctrl-g", GoSummary, Some("DesktopNative")),
+        KeyBinding::new("ctrl-h", ShowStashes, Some("DesktopNative")),
+        KeyBinding::new("ctrl-l", ToggleFileFilter, Some("DesktopNative")),
+        KeyBinding::new("f11", FullScreen, Some("DesktopNative")),
+        KeyBinding::new("ctrl-0", ResetScale, Some("DesktopNative")),
+        KeyBinding::new("ctrl-=", LargerScale, Some("DesktopNative")),
+        KeyBinding::new("ctrl--", SmallerScale, Some("DesktopNative")),
+        KeyBinding::new("ctrl-9", ExpandPane, Some("DesktopNative")),
+        KeyBinding::new("ctrl-8", ContractPane, Some("DesktopNative")),
+        KeyBinding::new("ctrl-shift-w", NewTree, Some("DesktopNative")),
+        KeyBinding::new("ctrl-i", NewIssue, Some("DesktopNative")),
+        KeyBinding::new("ctrl-backspace", RemoveRepo, Some("DesktopNative")),
         KeyBinding::new("f5", Refresh, Some("DesktopNative")),
         KeyBinding::new(
             if cfg!(target_os = "macos") {
@@ -476,6 +538,24 @@ pub fn bindings(cx: &mut App) {
         KeyBinding::new(submit, SubmitDraft, Some("DesktopNative")),
         KeyBinding::new(quit, Quit, Some("DesktopNative")),
         // Desktop's menu accelerators (app/src/main-process/menu/build-default-menu.ts).
+        KeyBinding::new(primary!("shift-n"), BranchNew, Some("DesktopNative")),
+        KeyBinding::new(primary!("shift-r"), BranchRename, Some("DesktopNative")),
+        KeyBinding::new(primary!("shift-d"), BranchDelete, Some("DesktopNative")),
+        KeyBinding::new(
+            primary!("shift-backspace"),
+            BranchDiscard,
+            Some("DesktopNative"),
+        ),
+        KeyBinding::new(primary!("shift-s"), BranchStash, Some("DesktopNative")),
+        KeyBinding::new(primary!("shift-u"), BranchUpdate, Some("DesktopNative")),
+        KeyBinding::new(primary!("shift-b"), BranchCompare, Some("DesktopNative")),
+        KeyBinding::new(primary!("shift-m"), BranchMerge, Some("DesktopNative")),
+        KeyBinding::new(primary!("shift-h"), BranchSquash, Some("DesktopNative")),
+        KeyBinding::new(primary!("shift-e"), BranchRebase, Some("DesktopNative")),
+        KeyBinding::new(primary!("shift-c"), BranchCompareWeb, Some("DesktopNative")),
+        KeyBinding::new(primary!("alt-b"), BranchViewWeb, Some("DesktopNative")),
+        KeyBinding::new(primary!("alt-p"), BranchPreview, Some("DesktopNative")),
+        KeyBinding::new(primary!("r"), BranchCreatePull, Some("DesktopNative")),
         KeyBinding::new(primary!("b"), ShowBranches, Some("DesktopNative")),
         KeyBinding::new(primary!("n"), NewRepository, Some("DesktopNative")),
         KeyBinding::new(primary!("shift-o"), CloneRepository, Some("DesktopNative")),
@@ -487,6 +567,7 @@ pub fn bindings(cx: &mut App) {
             ShowInFileManager,
             Some("DesktopNative"),
         ),
+        KeyBinding::new(primary!("shift-alt-a"), OpenWith, Some("DesktopNative")),
         KeyBinding::new(primary!("shift-a"), OpenInEditor, Some("DesktopNative")),
         KeyBinding::new("ctrl-`", OpenInTerminal, Some("DesktopNative")),
         KeyBinding::new(primary!("shift-g"), ViewOnGitHub, Some("DesktopNative")),
@@ -500,7 +581,7 @@ pub fn restored_bounds(saved: Option<Rect>, cx: &App) -> Bounds<Pixels> {
     let mut displays: Vec<_> = cx.primary_display().map(as_rect).into_iter().collect();
     displays.extend(cx.displays().into_iter().map(as_rect));
     saved.map_or_else(
-        || Bounds::centered(None, size(px(1100.), px(720.)), cx),
+        || Bounds::centered(None, size(px(960.), px(660.)), cx),
         |bounds| gpui_bounds(bounds.restore(&displays)),
     )
 }
@@ -544,6 +625,7 @@ fn restore_options(settings: &mut Preferences, saved: &Preferences) {
             settings.set(key, value);
         }
     }
+    settings.hooks = saved.hooks;
     settings.sidebar = saved.sidebar;
     settings.commit_files = saved.commit_files;
     settings
@@ -571,6 +653,7 @@ impl Shell {
         // Desktop's --font-size. Rem-based text and spacing scale with it.
         window.set_rem_size(px(crate::typography::BODY));
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Filter items"));
+        let clone_url_tab = settings.clone_url_tab;
         let changes_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter"));
         let local_optional = cx.new(|cx| InputState::new(window, cx));
         let diff = cx.new(|cx| review::DiffView::new(root_focus.clone(), window, cx));
@@ -624,6 +707,11 @@ impl Shell {
                     if matches!(event, InputEvent::PressEnter { .. }) {
                         shell.confirm_dialog(window, cx);
                     }
+                    if matches!(event, InputEvent::Change)
+                        && shell.overlay == Some(Overlay::CloneLocal)
+                    {
+                        shell.infer_destination(window, cx);
+                    }
                     shell.request_github_avatars(window, cx);
                     cx.notify();
                 },
@@ -632,6 +720,11 @@ impl Shell {
                 &local_optional,
                 window,
                 |shell, _, event: &InputEvent, window, cx| {
+                    if matches!(event, InputEvent::Change)
+                        && shell.overlay == Some(Overlay::CreateWorktree)
+                    {
+                        shell.infer_worktree_path(window, cx);
+                    }
                     if matches!(event, InputEvent::PressEnter { .. }) {
                         shell.confirm_dialog(window, cx);
                     }
@@ -717,7 +810,7 @@ impl Shell {
             clone_lfs: false,
             clone_submodules: false,
             clone_credentials: false,
-            clone_github_tab: false,
+            clone_github_tab: !clone_url_tab,
             open_select: None,
             settings_tab: repository_settings::SettingsTab::Remote,
             ignore: repository_settings::IgnoreEditor::new(window, cx),
@@ -732,6 +825,8 @@ impl Shell {
             history,
             graph,
             graph_commit,
+            scale: 100,
+            filter_visible: true,
             changes_filter,
             changes: ChangesState::default(),
             inactive_changes: HashMap::new(),
@@ -845,7 +940,8 @@ impl Shell {
             }
             Activation::OpenGitHub(link) => self.route_github_link(link.clone(), window, cx),
             Activation::CloneRepository { url, branch } => {
-                self.open_clone_local(window, cx);
+                self.clone_github_tab = false;
+                self.open_clone_form(window, cx);
                 self.search
                     .update(cx, |input, cx| input.set_value(url.clone(), window, cx));
                 self.clone_branch.update(cx, |input, cx| {
@@ -1001,7 +1097,7 @@ impl Shell {
                 if self.overlay == Some(Overlay::Menu) {
                     self.dismiss(window, cx);
                 }
-                self.open_folder(RepositoryFolder::Picker(None), window, cx);
+                self.open(Overlay::AddLocal, window, cx);
             }
             Command::MoreWidth => self.resize(self.sidebar() + 16, cx),
             Command::LessWidth => self.resize(self.sidebar() - 16, cx),
@@ -1029,6 +1125,7 @@ impl Shell {
                 .unwrap_or_default();
             let mut previous = std::mem::replace(&mut self.changes, next);
             if let Some(previous_id) = self.active {
+                self.remember_recent_repository(previous_id);
                 previous.query = self.changes_filter.read(cx).value().to_string();
                 self.inactive_changes.insert(previous_id, previous);
             }
@@ -1140,6 +1237,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let locating = matches!(source, RepositoryFolder::Picker(Some(_)));
+        let adding = self.overlay == Some(Overlay::AddLocal);
         self.notice = None;
         self.error = None;
         let previous_focus = window.focused(cx);
@@ -1216,6 +1314,9 @@ impl Shell {
                 }
                 match result {
                     Ok(Some(registration)) => {
+                        if adding && shell.overlay == Some(Overlay::AddLocal) {
+                            shell.dismiss(window, cx);
+                        }
                         let id = registration.id;
                         shell.remember_registration(registration);
                         if locating {
@@ -1225,8 +1326,12 @@ impl Shell {
                     }
                     Ok(None) => {}
                     Err(error) => {
-                        shell.notice = None;
-                        shell.report_open_error(error.into(), cx);
+                        if adding && shell.overlay == Some(Overlay::AddLocal) {
+                            shell.notify_error(error);
+                        } else {
+                            shell.notice = None;
+                            shell.report_open_error(error.into(), cx);
+                        }
                     }
                 }
                 cx.notify();
@@ -1271,12 +1376,21 @@ impl Shell {
         self.notice = None;
     }
 
+    fn dialog_repository(&self) -> Option<&Registration> {
+        match &self.dialog.repository_target {
+            Some(target) => self
+                .registration(target.id)
+                .filter(|r| r.path == target.path && r.git_dir == target.git_dir),
+            None => self.active.and_then(|id| self.registration(id)),
+        }
+    }
+
     fn save_repository_alias(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.overlay != Some(Overlay::RepositoryAlias) || self.registration_edit || self.quitting
         {
             return;
         }
-        let registration = self.active.and_then(|id| self.registration(id)).cloned();
+        let registration = self.dialog_repository().cloned();
         self.dismiss(window, cx);
         let Some(registration) = registration else {
             return;
@@ -1308,7 +1422,7 @@ impl Shell {
         }
         let registration = match self.overlay {
             Some(Overlay::ForgetMissing) => self.missing_registration(),
-            Some(Overlay::ForgetLocal) => self.active.and_then(|id| self.registration(id)),
+            Some(Overlay::ForgetLocal) => self.dialog_repository(),
             _ => return,
         }
         .cloned();
@@ -1333,7 +1447,33 @@ impl Shell {
                             .registrations
                             .retain(|known| known.id != id);
                         shell.unavailable_repositories.remove(&id);
-                        shell.clear_repository(cx);
+                        shell.recent_repositories.retain(|item| *item != id);
+                        if shell.active == Some(id) {
+                            shell.clear_repository(cx);
+                            let fallback = shell
+                                .recent_repositories
+                                .iter()
+                                .copied()
+                                .find(|id| {
+                                    shell.registration(*id).is_some()
+                                        && !shell.unavailable_repositories.contains(id)
+                                })
+                                .or_else(|| {
+                                    shell
+                                        .services
+                                        .repositories
+                                        .registrations
+                                        .iter()
+                                        .rev()
+                                        .find(|item| {
+                                            !shell.unavailable_repositories.contains(&item.id)
+                                        })
+                                        .map(|item| item.id)
+                                });
+                            if let Some(next) = fallback {
+                                shell.load(next, window, cx);
+                            }
+                        }
                         shell.graph.update(cx, |graph, _| graph.forget(id));
                         shell.inactive_drafts.remove(&id);
                         shell.inactive_changes.remove(&id);
@@ -1354,6 +1494,16 @@ impl Shell {
     }
 
     fn open(&mut self, overlay: Overlay, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(overlay, Overlay::ForgetLocal | Overlay::ForgetMissing)
+            && self.settings.value(Key::PromptRemove) == Value::Toggle(false)
+            && self.activity().accepts_writes()
+            && !self.registration_edit
+        {
+            // This removes only a registration. No filesystem deletion is authorized.
+            self.overlay = Some(overlay);
+            self.forget_missing(window, cx);
+            return;
+        }
         let reopened = self.overlay == Some(overlay);
         // Another dialog replaces Options, so its unsaved changes go as if it were cancelled.
         if !reopened {
@@ -1369,6 +1519,10 @@ impl Shell {
             self.earlier_notice = self.notice.clone();
         }
         self.overlay = Some(overlay);
+        if matches!(overlay, Overlay::Preferences | Overlay::CloneLocal) {
+            self.dialog.github = Some(github::PullRequests::default());
+            self.dialog.device_client = Some(cx.new(|cx| InputState::new(window, cx)));
+        }
         self.dialog.merge_choice = None;
         self.dialog.merge_options_open = false;
         if overlay != Overlay::RowMenu {
@@ -1380,6 +1534,7 @@ impl Shell {
         if overlay == Overlay::Preferences {
             if !reopened {
                 self.saved_preferences = Some(self.settings.clone());
+                self.load_git_options(window, cx);
             }
             self.load_integrations(window, cx);
             self.find_tools(cx);
@@ -1389,6 +1544,7 @@ impl Shell {
             overlay,
             Overlay::Repositories
                 | Overlay::Branches
+                | Overlay::Worktrees
                 | Overlay::PullRequests
                 | Overlay::GitHubTutorial
                 | Overlay::CompareBranches
@@ -1401,14 +1557,17 @@ impl Shell {
                 | Overlay::RepositoryAlias
                 | Overlay::LocalTools
                 | Overlay::CommitIdentity
+                | Overlay::CreateTag
+                | Overlay::CreateBranch
+                | Overlay::RenameBranch
+                | Overlay::AddLocal
                 | Overlay::CreateLocal
                 | Overlay::CloneLocal
                 | Overlay::RemoteEditor
         ) {
             let initial = if overlay == Overlay::RepositoryAlias {
-                self.active
-                    .and_then(|id| self.registration(id))
-                    .and_then(|registration| registration.alias.clone())
+                self.dialog_repository()
+                    .map(inspection::registration_label)
                     .unwrap_or_default()
             } else {
                 String::new()
@@ -1423,7 +1582,7 @@ impl Shell {
                 | Overlay::SquashBranches
                 | Overlay::RebaseBranches
                 | Overlay::HistoryDestination => "Filter",
-                Overlay::CreateLocal => "repository path",
+                Overlay::CreateLocal | Overlay::AddLocal => "repository path",
                 _ => "",
             };
             self.search.update(cx, |input, cx| {
@@ -1434,6 +1593,18 @@ impl Shell {
             window.focus(&focus, cx);
         } else {
             window.focus(&self.overlay_focus, cx);
+        }
+        if overlay == Overlay::Menu {
+            window.focus(&self.menu_focus.first(), cx);
+        }
+        if matches!(
+            overlay,
+            Overlay::MergeBranches | Overlay::SquashBranches | Overlay::RebaseBranches
+        ) && let Some(target) = self.update_target()
+            && target.name.strip_prefix("refs/heads/")
+                != self.inspection().and_then(|i| i.status.branch.as_deref())
+        {
+            self.choose_merge_branch(&target.name, window, cx);
         }
         cx.notify();
     }
@@ -1606,6 +1777,9 @@ impl Shell {
     }
 
     fn content(&self, colors: Palette, cx: &Context<Self>) -> gpui::AnyElement {
+        if let Some(cancel) = &self.clone_cancel {
+            return self.clone_progress_view(cancel, colors, cx);
+        }
         if self.settings.onboarding != Onboarding::Ready {
             return self.welcome(colors, cx);
         }

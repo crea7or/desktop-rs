@@ -4,6 +4,7 @@ use desktop_core::{
     GitHubPullDetails, GitHubPullRequest, GitHubRemote, GitHubService, GitHubSignIn, LocalAction,
     PullCheckout,
 };
+mod account_picker;
 mod check_actions;
 mod managed_repositories;
 mod people;
@@ -34,6 +35,9 @@ pub(super) struct PullRequests {
     assignments: HashMap<String, GitHubAccount>,
     link: Option<GitHubLink>,
     browse_repositories: bool,
+    publish_when_ready: bool,
+    author_when_ready: bool,
+    open_after_preview: bool,
     cloneable: Vec<GitHubCloneTarget>,
     prune_review: Option<Result<Vec<desktop_core::GitHubPruneCandidate>, String>>,
     publication: Option<publication::Form>,
@@ -55,17 +59,15 @@ pub(super) struct PullRequests {
 }
 
 impl PullRequests {
-    pub(super) fn has_selected_remote(&self) -> bool {
-        self.remotes.get(self.selected).is_some()
-    }
-}
-
-impl PullRequests {
     fn clear_avatars(&mut self) {
         self.avatar_reads.cancel();
         self.avatar_reads = CancelToken::default();
         self.avatars.clear();
     }
+    pub(super) fn publishing(&self) -> bool {
+        self.publish_when_ready || self.publication.is_some()
+    }
+
     pub(super) fn account_origin(&self) -> &str {
         self.remotes.get(self.selected).map_or_else(
             || self.account_host.as_deref().unwrap_or("https://github.com"),
@@ -459,7 +461,12 @@ impl Shell {
         state.contributors = None;
         state.clear_avatars();
         state.error = None;
-        self.load_pull_requests(None, window, cx);
+        if state.publish_when_ready && state.assignments.contains_key(state.account_origin()) {
+            state.publish_when_ready = false;
+            self.open_github_publication(window, cx);
+        } else {
+            self.load_pull_requests(None, window, cx);
+        }
     }
 
     pub(super) fn open_pull_requests(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -484,6 +491,19 @@ impl Shell {
                 .is_some_and(|state| state.link.as_ref() == Some(link))
     }
 
+    pub(super) fn author_pull_request(
+        &mut self,
+        create: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_pull_requests(window, cx);
+        if let Some(state) = &mut self.dialog.github {
+            state.author_when_ready = true;
+            state.open_after_preview = create;
+        }
+    }
+
     fn open_github_pulls(
         &mut self,
         link: Option<GitHubLink>,
@@ -499,6 +519,7 @@ impl Shell {
             return;
         };
         self.open(Overlay::PullRequests, window, cx);
+        self.dialog.device_client = Some(cx.new(|cx| InputState::new(window, cx)));
         let cancel = CancelToken::default();
         let mut state = PullRequests::default();
         state.task = Some(cancel.clone());
@@ -573,7 +594,24 @@ impl Shell {
                                 state.selected = selected;
                                 state.remotes = remotes;
                                 state.assignments = assignments;
-                                if state.pick_coauthors && !state.remotes.is_empty() {
+                                if state.author_when_ready && !state.remotes.is_empty() {
+                                    if state.open_after_preview {
+                                        // Prefer the existing pull for this exact tracked head.
+                                        shell.load_pull_requests(None,window,cx);
+                                    }else{
+                                        state.author_when_ready=false;
+                                        let base=state.remotes[state.selected].1.clone().unwrap_or_default();
+                                        shell.search.update(cx,|field,cx|field.set_value(base,window,cx));
+                                        shell.preview_github_pull(false,window,cx);
+                                    }
+                                } else if state.publish_when_ready && state.remotes.is_empty() {
+                                    if state.assignments.contains_key(state.account_origin()) {
+                                        state.publish_when_ready = false;
+                                        shell.open_github_publication(window,cx);
+                                    } else {
+                                        state.error = Some("Sign in or select an account to publish this repository.".into());
+                                    }
+                                } else if state.pick_coauthors && !state.remotes.is_empty() {
                                     shell.load_github_contributors(window, cx);
                                 } else {
                                     shell.load_pull_requests(link.as_ref().and_then(|link| link.pull), window, cx);
@@ -678,6 +716,40 @@ impl Shell {
                         Err(error) => state.error = Some(error),
                     }
                 }
+                if number.is_none()
+                    && let Some(state) = shell.dialog.github.as_ref()
+                    && state.author_when_ready
+                {
+                    let existing = state
+                        .list
+                        .iter()
+                        .find(|pull| pull.open && shell.is_current_pull(pull, state))
+                        .map(|pull| pull.number);
+                    let base = state
+                        .remotes
+                        .get(state.selected)
+                        .and_then(|(_, base)| base.clone())
+                        .unwrap_or_default();
+                    let ready = state.error.is_none();
+                    if let Some(state) = &mut shell.dialog.github {
+                        state.author_when_ready = false;
+                        if !ready || existing.is_some() {
+                            state.open_after_preview = false;
+                        }
+                    }
+                    if ready {
+                        if let Some(number) = existing {
+                            shell.open_github_page(GitHubPage::Pull(number), cx);
+                            shell.load_pull_requests(Some(number), window, cx);
+                        } else {
+                            shell
+                                .search
+                                .update(cx, |field, cx| field.set_value(base, window, cx));
+                            shell.preview_github_pull(false, window, cx);
+                        }
+                        return;
+                    }
+                }
                 shell.request_github_avatars(window, cx);
                 if read_ci {
                     shell.request_pull_ci(window, cx);
@@ -757,6 +829,20 @@ impl Shell {
             return;
         };
         let origin = state.account_origin().to_owned();
+        if !service.sign_in_available(&origin) {
+            let client = self
+                .dialog
+                .device_client
+                .as_ref()
+                .map(|input| input.read(cx).value().trim().to_owned())
+                .unwrap_or_default();
+            if let Err(error) = service.configure_device_client(&origin, &client) {
+                state.error = Some(error);
+                cx.notify();
+                return;
+            }
+            self.settings.device_clients.insert(origin.clone(), client);
+        }
         if let Some(task) = state.task.take() {
             task.cancel();
         }
@@ -768,12 +854,18 @@ impl Shell {
         state.error = None;
         let read = cancel.clone();
         let worker_service = service.clone();
+        self.queue_save(window, cx);
         let worker =
             cx.background_spawn(async move { worker_service.begin_sign_in(&origin, &read) });
         cx.spawn_in(window, async move |shell, cx| {
             let mut result = Some(worker.await);
             let _ = shell.update_in(cx, |shell, _, cx| {
-                if cancel.is_cancelled() || shell.overlay != Some(Overlay::PullRequests) {
+                if cancel.is_cancelled()
+                    || !matches!(
+                        shell.overlay,
+                        Some(Overlay::PullRequests | Overlay::Preferences | Overlay::CloneLocal)
+                    )
+                {
                     return;
                 }
                 if let Some(state) = shell.dialog.github.as_mut() {
@@ -828,13 +920,26 @@ impl Shell {
         cx.spawn_in(window, async move |shell, cx| {
             let result = worker.await;
             let _ = shell.update_in(cx, |shell, _, cx| {
-                if cancel.is_cancelled() || shell.overlay != Some(Overlay::PullRequests) {
+                if cancel.is_cancelled()
+                    || !matches!(
+                        shell.overlay,
+                        Some(Overlay::PullRequests | Overlay::Preferences | Overlay::CloneLocal)
+                    )
+                {
                     return;
                 }
                 if let Some(state) = &mut shell.dialog.github {
                     state.task.take();
                     match result {
-                        Ok(list) => state.cloneable = list,
+                        Ok(mut list) => {
+                            list.sort_by_cached_key(|item| {
+                                (
+                                    item.repository.owner.to_lowercase(),
+                                    item.repository.name.to_lowercase(),
+                                )
+                            });
+                            state.cloneable = list;
+                        }
                         Err(error) => state.error = Some(error),
                     }
                     cx.notify();
@@ -852,6 +957,7 @@ impl Shell {
         cx: &Context<Self>,
     ) -> gpui::AnyElement {
         let filter = self.search.read(cx).value().trim().to_lowercase();
+        let mut previous_owner = None;
         div()
             .flex()
             .flex_col()
@@ -864,6 +970,15 @@ impl Shell {
                 state.task.is_none() && state.error.is_none() && state.cloneable.is_empty(),
                 |panel| panel.child(text!("No accessible repositories were found.")),
             )
+            .when(
+                !state.cloneable.is_empty()
+                    && !state.cloneable.iter().any(|target| {
+                        format!("{}/{}", target.repository.owner, target.repository.name)
+                            .to_lowercase()
+                            .contains(&filter)
+                    }),
+                |panel| panel.child(text!("No repositories match your filter.")),
+            )
             .children(
                 state
                     .cloneable
@@ -872,28 +987,56 @@ impl Shell {
                     .filter_map(|(row, target)| {
                         let name =
                             format!("{}/{}", target.repository.owner, target.repository.name);
-                        (filter.is_empty() || name.contains(&filter)).then(|| {
+                        (filter.is_empty() || name.to_lowercase().contains(&filter)).then(|| {
                             let target = target.clone();
+                            let owner = target.repository.owner.clone();
+                            let show_header =
+                                previous_owner.replace(owner.clone()).as_ref() != Some(&owner);
                             let label = format!(
                                 "Clone {name}…{}",
                                 if target.private { " · Private" } else { "" }
                             );
-                            button(
-                                ("github-clone-target", row),
-                                label,
-                                cfg!(windows),
-                                colors,
-                                cx.listener(move |shell, _, window, cx| {
-                                    shell.open_clone_local(window, cx);
-                                    shell.search.update(cx, |field, cx| {
-                                        field.set_value(target.address.clone(), window, cx)
-                                    });
-                                    shell.clone_branch.update(cx, |field, cx| {
-                                        field.set_value(target.default_branch.clone(), window, cx)
-                                    });
-                                }),
-                            )
-                            .text_left()
+                            div()
+                                .flex()
+                                .flex_col()
+                                .when(show_header, |group| {
+                                    group.child(div().type_strong().child(text!(owner)))
+                                })
+                                .child(
+                                    button(
+                                        ("github-clone-target", row),
+                                        label,
+                                        cfg!(windows),
+                                        colors,
+                                        cx.listener(move |shell, _, window, cx| {
+                                            let account = shell
+                                                .github_account(&target.repository.origin)
+                                                .cloned();
+                                            shell.clone_github_tab = false;
+                                            if shell.overlay != Some(Overlay::CloneLocal) {
+                                                shell.open_clone_form(window, cx);
+                                            } else {
+                                                shell.dialog.github = Some(PullRequests::default());
+                                                shell.dialog.other_clone_input.clear();
+                                            }
+                                            shell.dialog.private_clone = account
+                                                .filter(|_| target.private)
+                                                .map(|account| (account, target.clone()));
+                                            shell.search.update(cx, |field, cx| {
+                                                field.set_value(target.address.clone(), window, cx)
+                                            });
+                                            shell.infer_destination(window, cx);
+                                            shell.clone_branch.update(cx, |field, cx| {
+                                                field.set_value(
+                                                    target.default_branch.clone(),
+                                                    window,
+                                                    cx,
+                                                )
+                                            });
+                                        }),
+                                    )
+                                    .text_left(),
+                                )
                         })
                     }),
             )
@@ -920,7 +1063,12 @@ impl Shell {
         cx.spawn_in(window, async move |shell, cx| {
             let result = worker.await;
             let _ = shell.update_in(cx, |shell, window, cx| {
-                if cancel.is_cancelled() || shell.overlay != Some(Overlay::PullRequests) {
+                if cancel.is_cancelled()
+                    || !matches!(
+                        shell.overlay,
+                        Some(Overlay::PullRequests | Overlay::Preferences | Overlay::CloneLocal)
+                    )
+                {
                     return;
                 }
                 let Some(state) = shell.dialog.github.as_mut() else {
@@ -931,7 +1079,20 @@ impl Shell {
                 match result {
                     Ok(account) => {
                         let origin = account.origin.clone();
-                        shell.set_github_account(&origin, Some(account), window, cx);
+                        if shell.overlay == Some(Overlay::PullRequests) {
+                            shell.set_github_account(&origin, Some(account), window, cx);
+                        } else if shell.overlay == Some(Overlay::CloneLocal) {
+                            state.assignments.insert(origin, account);
+                            shell.browse_github_repositories(window, cx);
+                        } else if shell.overlay == Some(Overlay::Preferences)
+                            && shell.settings.onboarding != Onboarding::Ready
+                        {
+                            shell.dismiss(window, cx);
+                            shell.welcome_step(Onboarding::Identity, window, cx);
+                        } else {
+                            state.error = None;
+                            shell.notice = Some(format!("Signed in as @{}.", account.login).into());
+                        }
                     }
                     Err(error) => state.error = Some(error),
                 }
@@ -944,9 +1105,18 @@ impl Shell {
 
     pub(super) fn open_github_page(&self, page: GitHubPage<'_>, cx: &Context<Self>) {
         if let Some(service) = &self.services.github
-            && let Some(state) = &self.dialog.github
-            && let Some((remote, _)) = state.remotes.get(state.selected)
-            && let Some(url) = service.page(&remote.repository, page)
+            && let Some(repository) = self
+                .dialog
+                .github
+                .as_ref()
+                .and_then(|state| {
+                    state
+                        .remotes
+                        .get(state.selected)
+                        .map(|(remote, _)| &remote.repository)
+                })
+                .or(self.github_repository.as_ref())
+            && let Some(url) = service.page(repository, page)
         {
             cx.open_url(&url);
         }
@@ -1152,19 +1322,27 @@ impl Shell {
         });
         cx.spawn_in(window, async move |shell, cx| {
             let result = worker.await;
-            let _ = shell.update_in(cx, |shell, _, cx| {
+            let _ = shell.update_in(cx, |shell, window, cx| {
                 if cancel.is_cancelled() || shell.overlay != Some(Overlay::PullRequests) { return; }
                 let current = shell.inspection().map(|inspection| (inspection.status.head.clone(), inspection.status.branch.clone()));
                 let Some(state) = &mut shell.dialog.github else { return; };
                 state.task.take();
                 match result {
                     Ok((comparison, url, local_tip, local_preview)) => {
+                        let launch=std::mem::take(&mut state.open_after_preview) && !open && !local_preview && comparison.ahead>0 && comparison.head_tip==local_tip
+                            && current.as_ref().is_some_and(|(tip,branch)|tip.as_ref()==Some(&local_tip)&&branch.as_ref()==Some(&reviewed_branch));
                         state.comparison = Some(comparison);
+                        if launch{
+                            // Re-read the remote comparison before navigating. The web form
+                            // remains responsible for the user's final submission.
+                            shell.preview_github_pull(true,window,cx);
+                            return;
+                        }
                         state.local_preview = local_preview;
                         if let Some(url) = url.filter(|_| current.as_ref().is_some_and(|(tip, branch)| tip.as_ref() == Some(&local_tip) && branch.as_ref() == Some(&reviewed_branch))) { cx.open_url(&url); }
                         else if open { state.error = Some("The base or head changed. Review the updated range before opening GitHub.".into()); }
                     }
-                    Err(error) => { state.comparison = None; state.error = Some(error); }
+                    Err(error) => {state.open_after_preview=false; state.comparison = None; state.error = Some(error); }
                 }
                 cx.notify();
             });
@@ -1487,6 +1665,21 @@ impl Shell {
                 colors,
                 cx.listener(|shell, _, window, cx| shell.open_tutorial(window, cx)),
             ));
+        }
+        if state.publish_when_ready {
+            return panel
+                .when(loading, |panel| {
+                    panel.child(crate::controls::loading(
+                        "github-loading",
+                        "Loading from GitHub…",
+                        colors,
+                    ))
+                })
+                .when_some(state.error.clone(), |panel, error| {
+                    panel.child(status("github-error", error, true, colors))
+                })
+                .child(self.github_account_view(state.account_origin(), state, colors, cx))
+                .into_any_element();
         }
         if let Some(form) = &state.publication {
             return panel
@@ -2180,7 +2373,12 @@ impl Shell {
                         {
                             service.cancel_sign_in(sign_in.id);
                         }
-                        shell.load_pull_requests(None, window, cx);
+                        if shell.overlay == Some(Overlay::PullRequests) {
+                            shell.load_pull_requests(None, window, cx);
+                        } else {
+                            shell.dialog.github = Some(PullRequests::default());
+                            cx.notify();
+                        }
                     }),
                 ))
                 .into_any_element();
@@ -2318,7 +2516,11 @@ impl Shell {
                 }),
         );
         panel
-            .when(service.sign_in_available(origin), |panel| {
+            .when(!service.sign_in_available(origin),|panel|panel.when_some(self.dialog.device_client.as_ref(),|panel,input|{
+                panel.child(text!("Enter the public client ID of your device-flow app for this host. Never enter a secret."))
+                    .child(crate::controls::field("OAuth client ID",colors).child(crate::controls::text_input(input,colors).aria_label("OAuth client ID")))
+            }))
+            .when(self.dialog.device_client.is_some() || service.sign_in_available(origin), |panel| {
                 panel.child(button(
                     "github-sign-in",
                     "Sign in to GitHub…",

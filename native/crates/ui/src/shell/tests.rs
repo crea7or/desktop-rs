@@ -81,6 +81,7 @@ async fn open_at(
                 let mut settings = Preferences::default();
                 settings.onboarding = onboarding;
                 let services = ShellServices {
+                    diagnostics: None,
                     sessions: demo.clone(),
                     repositories: RepositoryAccess {
                         service: demo,
@@ -285,31 +286,37 @@ async fn folder_command_distinguishes_cancel_from_selection(cx: &mut TestAppCont
     let (shell, mut view) = open(cx).await;
     view.dispatch_action(OpenFolder);
     view.run_until_parked();
-    assert!(cx.did_prompt_for_paths());
-    shell.update_in(&mut view, |shell, _, _| {
-        assert!(!shell.command_enabled(Command::Browse));
+    shell.update_in(&mut view, |shell, window, cx| {
+        assert_eq!(shell.overlay, Some(Overlay::AddLocal));
+        assert!(shell.search.read(cx).value().is_empty());
+        shell.choose_create_parent(window, cx);
     });
+    view.run_until_parked();
+    assert!(cx.did_prompt_for_paths());
     cx.simulate_path_prompt_response(|options| {
         assert!(options.directories);
         assert!(!options.files && !options.multiple);
         None
     });
     view.run_until_parked();
-    shell.update_in(&mut view, |shell, _, _| {
-        assert!(shell.command_enabled(Command::Browse));
-        assert!(shell.notice.is_none());
+    shell.update_in(&mut view, |shell, window, cx| {
+        assert_eq!(shell.overlay, Some(Overlay::AddLocal));
+        assert!(shell.search.read(cx).value().is_empty());
+        shell.choose_create_parent(window, cx);
     });
-
-    view.dispatch_action(OpenFolder);
     view.run_until_parked();
     cx.simulate_path_prompt_response(|_| Some(vec![std::env::temp_dir().join("fixture")]));
     view.run_until_parked();
-    shell.update_in(&mut view, |shell, _, _| {
-        assert!(shell.command_enabled(Command::Browse));
-        // The chosen folder reaches the repository service, which the demo refuses.
-        assert!(shell.notice.is_none());
+    shell.update_in(&mut view, |shell, window, cx| {
+        assert!(shell.search.read(cx).value().ends_with("fixture"));
+        shell.confirm_dialog(window, cx);
+    });
+    view.run_until_parked();
+    shell.update_in(&mut view, |shell, _, cx| {
+        assert_eq!(shell.overlay, Some(Overlay::AddLocal));
+        assert!(shell.search.read(cx).value().ends_with("fixture"));
         assert_eq!(
-            shell.error.as_deref(),
+            shell.notice.as_deref(),
             Some("Adding a repository is unavailable in the demo.")
         );
         assert_eq!(shell.active, None);
@@ -353,6 +360,7 @@ async fn commits_skip_review_like_desktop_unless_a_safeguard_applies(cx: &mut Te
     };
     let commit = |amend: bool, sign: bool, index: WorkingIndex| {
         LocalAction::Commit(CommitIntent {
+            bypass_hooks: false,
             attribution: Some(CommitAttribution {
                 identity: CommitIdentity::Git,
                 author: person(),
@@ -416,10 +424,9 @@ async fn dialogs_offer_desktops_default_and_cancel_buttons(cx: &mut TestAppConte
         assert!(!remove.enabled, "nothing to remove without a repository");
         // Repository settings save .gitignore from the footer, once the file is read.
         shell.settings_tab = super::repository_settings::SettingsTab::Remote;
-        assert!(
-            shell.dialog_action(Overlay::Remotes, cx).is_none(),
-            "Remote: only Close"
-        );
+        let save = shell.dialog_action(Overlay::Remotes, cx).expect("Save");
+        assert_eq!(save.label, "Save");
+        assert!(!save.enabled, "An unloaded origin must never be written");
         shell.settings_tab = super::repository_settings::SettingsTab::IgnoredFiles;
         let save = shell.dialog_action(Overlay::Remotes, cx).expect("Save");
         assert_eq!(save.label, "Save");
@@ -1084,12 +1091,12 @@ async fn pane_widths_are_kept_and_leave_room_for_the_diff(cx: &mut TestAppContex
     };
     window.dispatch_action(ShowHistory);
     draw(&mut window, 1600.);
-    drag(&mut window, 260 - 3, 500 - 3);
+    drag(&mut window, Preferences::default().sidebar - 3, 500 - 3);
     let (sidebar, files) = last().unwrap();
     assert!((495..=505).contains(&sidebar), "{sidebar}");
-    assert_eq!(files, 300);
+    assert_eq!(files, 250);
     draw(&mut window, 1600.);
-    drag(&mut window, sidebar + 300 - 3, sidebar + 400 - 3);
+    drag(&mut window, sidebar + files - 3, sidebar + 400 - 3);
     assert_eq!(last(), Some((sidebar, 400)));
     // As far as the diff allows.
     draw(&mut window, 1600.);
@@ -1111,7 +1118,25 @@ async fn pane_widths_are_kept_and_leave_room_for_the_diff(cx: &mut TestAppContex
 }
 
 #[gpui::test]
-async fn a_running_sync_is_cancelled_from_its_button(cx: &mut TestAppContext) {
+async fn push_stays_available_during_status_reads_but_not_writes(cx: &mut TestAppContext) {
+    use desktop_core::SyncKind;
+    let (shell, mut window) = loaded(cx).await;
+    shell.update_in(&mut window, |shell, _, _| {
+        shell.session_task = Some(Task::ready(()));
+        shell.refresh_pending = Some(RepositoryChange::Unknown);
+        assert!(shell.sync_ready(SyncKind::Push));
+        assert!(!shell.sync_ready(SyncKind::ForcePush));
+        assert!(!shell.sync_ready(SyncKind::Pull));
+        shell.background_transfer = Some(CancelToken::default());
+        assert!(!shell.sync_ready(SyncKind::Push));
+        shell.background_transfer = None;
+        shell.local_task = Some(Task::ready(()));
+        assert!(!shell.sync_ready(SyncKind::Push));
+    });
+}
+
+#[gpui::test]
+async fn running_transfers_show_progress_without_cancel_buttons(cx: &mut TestAppContext) {
     let (shell, mut window) = loaded(cx).await;
     let draw = |window: &mut gpui::VisualTestContext| {
         window.update(|window, cx| window.draw(cx).clear(cx));
@@ -1126,22 +1151,90 @@ async fn a_running_sync_is_cancelled_from_its_button(cx: &mut TestAppContext) {
         cx.notify();
     });
     draw(&mut window);
-    let cancel = window.debug_bounds("cancel-sync").unwrap();
     let button = window.debug_bounds("sync-button").unwrap();
     let backdrop = window.debug_bounds("sync-backdrop").unwrap();
     assert!(backdrop.top() >= button.bottom());
-    assert_eq!(cancel.size.width, px(34.));
-    assert_eq!(cancel.right(), button.right());
-    assert_eq!(cancel.size.height, button.size.height);
-    window.simulate_click(cancel.center(), gpui::Modifiers::default());
-    assert!(token.is_cancelled());
+    assert!(window.debug_bounds("cancel-sync").is_none());
+    let mut former_cancel = button.center();
+    former_cancel.x = button.right() - px(17.);
+    window.simulate_click(former_cancel, gpui::Modifiers::default());
+    assert!(!token.is_cancelled());
+    token.cancel();
     draw(&mut window);
     assert!(window.debug_bounds("sync-backdrop").is_some());
 
+    let clone = CancelToken::tracking_transfer();
     shell.update_in(&mut window, |shell, _, cx| {
         shell.sync_operation.take();
+        shell.clone_cancel = Some(clone.clone());
         cx.notify();
     });
     draw(&mut window);
     assert!(window.debug_bounds("sync-backdrop").is_none());
+    assert!(window.debug_bounds("clone-progress").is_some());
+    assert!(window.debug_bounds("cancel-clone").is_none());
+    clone.report_transfer(desktop_core::TransferStage::Receiving, 50);
+    shell.update_in(&mut window, |_, _, cx| cx.notify());
+    draw(&mut window);
+    assert!(window.debug_bounds("clone-progress").is_some());
+    assert!(window.debug_bounds("cancel-clone").is_none());
+    assert!(!clone.is_cancelled());
+}
+
+#[gpui::test]
+async fn row_dialog_uses_inactive_worktree_without_switching(cx: &mut TestAppContext) {
+    let (shell, mut window) = loaded(cx).await;
+    for overlay in [Overlay::CreateWorktree, Overlay::Remotes] {
+        shell.update_in(&mut window, |shell, window, cx| {
+            shell.open(Overlay::Repositories, window, cx);
+            shell.dialog.repository_target =
+                Some(shell.registration(RepositoryId(2)).unwrap().clone());
+            shell.open_row_dialog(overlay, window, cx);
+        });
+        window.run_until_parked();
+        shell.update_in(&mut window, |shell, window, cx| {
+            assert_eq!(shell.overlay, Some(overlay));
+            assert_eq!(shell.active, Some(RepositoryId(1)));
+            assert_eq!(shell.dialog_repository().unwrap().id, RepositoryId(2));
+            assert_eq!(
+                shell.dialog_inspection().unwrap().worktree,
+                crate::demo::inspection(RepositoryId(2)).worktree
+            );
+            shell.dismiss(window, cx);
+            assert_eq!(shell.dialog_repository().unwrap().id, RepositoryId(1));
+        });
+    }
+}
+
+#[gpui::test]
+async fn tag_name_errors_disable_creation(cx: &mut TestAppContext) {
+    let (shell, mut window) = loaded(cx).await;
+    shell.update_in(&mut window, |shell, window, cx| {
+        let commit = shell.inspection().unwrap().status.head.clone().unwrap();
+        shell.open_reference_dialog(Overlay::CreateTag, Some(commit), window, cx);
+        for (name, enabled) in [("", false), ("a..b", false), ("release/1.2", true)] {
+            shell
+                .search
+                .update(cx, |input, cx| input.set_value(name, window, cx));
+            assert_eq!(
+                shell.dialog_action(Overlay::CreateTag, cx).unwrap().enabled,
+                enabled
+            );
+        }
+    });
+}
+
+#[gpui::test]
+async fn new_branch_accepts_spaces_and_cancel_clears_the_target(cx: &mut TestAppContext) {
+    let (shell, mut window) = loaded(cx).await;
+    shell.update_in(&mut window, |shell, window, cx| {
+        shell.open_reference_dialog(Overlay::CreateBranch, None, window, cx);
+        assert_eq!(shell.overlay, Some(Overlay::CreateBranch));
+        shell.search.update(cx, |field, cx| {
+            field.set_value("topic with spaces", window, cx)
+        });
+        assert!(shell.reference_error(cx).is_none());
+        shell.dismiss(window, cx);
+        assert!(shell.dialog.reference_draft.is_none());
+    });
 }

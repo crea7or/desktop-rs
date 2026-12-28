@@ -469,12 +469,12 @@ impl Shell {
             return;
         }
         let Some(expected) = self
-            .inspection()
+            .dialog_inspection()
             .map(|inspection| inspection.status.clone())
         else {
             return;
         };
-        let Some(registration) = self.active.and_then(|id| self.registration(id)).cloned() else {
+        let Some(registration) = self.dialog_repository().cloned() else {
             return;
         };
         let access = &self.services.repositories;
@@ -490,7 +490,7 @@ impl Shell {
             let (registration, expected, result) = worker.await;
             let _ = weak.update_in(cx, |shell, window, cx| {
                 shell.local_task.take();
-                if shell.active != Some(registration.id) || shell.quitting {
+                if shell.registration(registration.id) != Some(&registration) || shell.quitting {
                     return;
                 }
                 match result {
@@ -536,7 +536,44 @@ impl Shell {
         cx.notify();
     }
 
+    pub(super) fn default_repository_folder(&self) -> String {
+        self.services
+            .repositories
+            .registrations
+            .last()
+            .and_then(|r| r.path.parent())
+            .map(std::path::Path::to_owned)
+            .or_else(|| std::env::var_os("USERPROFILE").map(std::path::PathBuf::from))
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
+
+    pub(super) fn infer_destination(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.clone_github_tab || self.clone_replacing.is_some() {
+            return;
+        }
+        let current = self.local_optional.read(cx).value();
+        if !current.is_empty() && current.as_ref() != self.dialog.inferred_destination.as_str() {
+            return;
+        }
+        let source = self.search.read(cx).value();
+        let mut path = std::path::PathBuf::from(self.default_repository_folder());
+        if let Some(name) = desktop_core::clone_folder_name(source.trim()) {
+            path.push(name);
+        }
+        let inferred = path.to_string_lossy().into_owned();
+        self.dialog.inferred_destination = inferred.clone();
+        if current.as_ref() != inferred.as_str() {
+            self.local_optional
+                .update(cx, |input, cx| input.set_value(inferred, window, cx));
+        }
+    }
+
     pub(super) fn open_clone_local(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.clone_github_tab = !self.settings.clone_url_tab;
+        self.open_clone_form(window, cx);
+    }
+    pub(super) fn open_clone_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.clone_replacing = None;
         self.clone_lfs = false;
         self.clone_submodules = false;
@@ -547,13 +584,32 @@ impl Shell {
         self.clone_branch
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.open(Overlay::CloneLocal, window, cx);
+        self.infer_destination(window, cx);
+        if self.clone_github_tab {
+            self.load_clone_account(window, cx);
+        }
+    }
+
+    pub(super) fn reclone_source(&self) -> Option<&str> {
+        let origin = self
+            .repository_summaries
+            .get(&self.missing_registration()?.id)?
+            .origin
+            .as_deref()?;
+        (origin.starts_with("https://") && !origin.contains(['@', '?', '#'])).then_some(origin)
     }
 
     pub(super) fn open_reclone(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(missing) = self.missing_registration().cloned() else {
             return;
         };
-        self.open_clone_local(window, cx);
+        let Some(source) = self.reclone_source().map(str::to_owned) else {
+            return;
+        };
+        self.clone_github_tab = false;
+        self.open_clone_form(window, cx);
+        self.search
+            .update(cx, |input, cx| input.set_value(source, window, cx));
         self.local_optional.update(cx, |input, cx| {
             input.set_value(missing.path.to_string_lossy().into_owned(), window, cx)
         });
@@ -615,8 +671,25 @@ impl Shell {
                 label,
                 idle,
                 colors,
-                cx.listener(move |this, _, _, cx| {
+                cx.listener(move |this, _, window, cx| {
+                    if this.clone_github_tab == github {
+                        return;
+                    }
+                    let draft = this.search.read(cx).value().to_string();
+                    let next = std::mem::replace(&mut this.dialog.other_clone_input, draft);
+                    this.search
+                        .update(cx, |field, cx| field.set_value(next, window, cx));
                     this.clone_github_tab = github;
+                    this.dialog.private_clone = None;
+                    this.settings.clone_url_tab = !github;
+                    this.queue_save(window, cx);
+                    this.infer_destination(window, cx);
+                    this.dialog.github = Some(github::PullRequests::default());
+                    if github {
+                        this.load_clone_account(window, cx);
+                    } else {
+                        window.focus(&this.search.focus_handle(cx), cx);
+                    }
                     cx.notify();
                 }),
             )
@@ -668,21 +741,23 @@ impl Shell {
             .child(tab("clone-tab-github", "GitHub", true))
             .child(tab("clone-tab-url", "URL", false));
         let body = if self.clone_github_tab {
-            div().flex().flex_col().gap_2().child(hint(
-                "Your GitHub.com repositories are listed in the pull request list: sign in there, then choose Browse repositories…. Switch to URL to clone by address.",
-                colors,
-            ))
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(self.account_picker(true, colors, cx))
         } else {
             div()
                 .flex()
                 .flex_col()
                 .gap_3()
                 .child(
-                    field("Repository URL or path to a bare repository", colors).child(
+                    field("Repository URL, owner/name or local bare repository", colors).child(
                         crate::controls::text_input(&self.search, colors)
                             .aria_label("Repository URL or path to a bare repository"),
                     ),
                 )
+                .when_some(self.dialog.private_clone.as_ref().filter(|(_,target)|self.search.read(cx).value().trim()==target.address),|panel,(account,_)|panel.child(text!(format!("Private repository · Clone as @{} on {}",account.login,account.origin))))
                 .child(
                     field("Local path", colors).child(
                         div()
@@ -702,11 +777,15 @@ impl Shell {
                             )),
                     ),
                 )
-                .child(
+                .child(crate::controls::link_button("clone-advanced",if self.dialog.advanced_repository{"Hide advanced options"}else{"Advanced options"},true,colors,cx.listener(|this,_,_,cx|{
+                    this.dialog.advanced_repository = !this.dialog.advanced_repository;
+                    cx.notify();
+                })))
+                .when(self.dialog.advanced_repository || !self.clone_branch.read(cx).value().is_empty(),|panel|panel.child(
                     field("Branch (optional)", colors)
                         .child(crate::controls::text_input(&self.clone_branch, colors).aria_label("Branch (optional)")),
-                )
-                .when(self.search.read(cx).value().trim().starts_with("https://"), |panel| {
+                ))
+                .when(self.dialog.advanced_repository && self.search.read(cx).value().trim().starts_with("https://"), |panel| {
                     panel
                         .child(option("clone-download-lfs", "Download Git LFS files", self.clone_lfs, |this| this.clone_lfs = !this.clone_lfs))
                         .child(option("clone-submodules", "Initialize submodules from the same origin", self.clone_submodules, |this| this.clone_submodules = !this.clone_submodules))
@@ -732,15 +811,46 @@ impl Shell {
     }
 
     pub(super) fn clone_local(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.activity().busy() || self.overlay != Some(Overlay::CloneLocal) {
+        if self.clone_github_tab
+            || self.activity().busy()
+            || self.overlay != Some(Overlay::CloneLocal)
+        {
             return;
         }
         let access = &self.services.repositories;
         let service = access.service.clone();
         let branch = self.clone_branch.read(cx).value().trim().to_owned();
         let source = self.search.read(cx).value().trim().to_owned();
+        let source = match source.split_once('/') {
+            Some((owner, repo))
+                if !owner.is_empty()
+                    && !repo.is_empty()
+                    && !owner.starts_with('-')
+                    && owner
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                    && desktop_core::valid_clone_folder_name(repo)
+                    && repo
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) =>
+            {
+                format!("https://github.com/{owner}/{repo}")
+            }
+            _ => source,
+        };
         let destination = self.local_optional.read(cx).value().trim().to_owned();
         let replacing = self.clone_replacing.clone();
+        let selected = self
+            .dialog
+            .private_clone
+            .clone()
+            .filter(|(_, target)| target.address == source);
+        let github = self.services.github.clone();
+        if selected.is_some() && self.clone_submodules {
+            self.notice=Some("Clone this private repository first, then initialize submodules separately. Its account is scoped to the selected URL.".into());
+            cx.notify();
+            return;
+        }
         self.dismiss(window, cx);
         let cancel = CancelToken::tracking_transfer().with_native_clone_credentials(
             self.clone_credentials && source.starts_with("https://"),
@@ -757,7 +867,35 @@ impl Shell {
                 initialize_submodules: source.starts_with("https://") && self.clone_submodules,
             };
             let replacing = replacing.clone();
+            let selected = selected.clone();
             async move {
+                // Only the exact HTTPS endpoint returned by the authenticated list can
+                // use this credential. A typed URL uses the ordinary Git transport.
+                let cancel = if let Some((account, target)) = selected {
+                    let github = github.ok_or("GitHub is unavailable. Reopen Clone to sign in.")?;
+                    if !target.address.starts_with("https://")
+                        || account.origin != target.repository.origin
+                        || !github
+                            .identify_remote("origin", &target.address)
+                            .is_some_and(|r| {
+                                r.repository == target.repository && r.address == target.address
+                            })
+                        || !github
+                            .accounts(&account.origin)
+                            .iter()
+                            .any(|saved| saved.same_identity(&account))
+                    {
+                        return Err(
+                            "The selected repository or account changed. Select it again in Clone."
+                                .into(),
+                        );
+                    }
+                    let credential =
+                        github.git_credential(&target.repository, &account, &cancel)?;
+                    cancel.with_pinned_credential(target.address, credential)
+                } else {
+                    cancel
+                };
                 if let Some(previous) = replacing {
                     service.reclone_missing(&previous, request, &cancel)
                 } else {
@@ -784,6 +922,7 @@ impl Shell {
                     }
                     Err(error) if !shell.quitting => {
                         shell.open(Overlay::CloneLocal, window, cx);
+                        shell.dialog.private_clone = selected;
                         shell
                             .search
                             .update(cx, |input, cx| input.set_value(source, window, cx));
@@ -801,6 +940,54 @@ impl Shell {
             });
         }));
         cx.notify();
+    }
+
+    pub(super) fn clone_progress_view(
+        &self,
+        token: &CancelToken,
+        colors: Palette,
+        cx: &Context<Self>,
+    ) -> gpui::AnyElement {
+        let progress = token.transfer_progress();
+        let path = self.local_optional.read(cx).value();
+        let name = std::path::Path::new(path.as_ref())
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy();
+        let bar = match progress {
+            Some(stage) => {
+                crate::controls::progress_bar("clone-progress", clone_percent(stage), colors)
+            }
+            None => crate::controls::indeterminate_progress_bar(
+                "clone-progress",
+                "Starting to clone",
+                colors,
+            ),
+        }
+        .w_full()
+        .debug_selector(|| "clone-progress".to_owned());
+        div()
+            .id("cloning-repository")
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .w(px(420.))
+                    .gap_3()
+                    .child(div().type_title().child(text!(format!("Cloning {name}"))))
+                    .child(bar)
+                    .child(text!(
+                        self.notice
+                            .clone()
+                            .unwrap_or_else(|| "Cloning repository…".into())
+                    )),
+            )
+            .into_any_element()
     }
 
     pub(super) fn watch_transfer(
@@ -909,6 +1096,17 @@ impl Shell {
         })
     }
 
+    pub(super) fn sync_ready(&self, kind: SyncKind) -> bool {
+        let activity = self.activity();
+        // Ordinary Push reviews the displayed snapshot against Git and checks
+        // it again under the write lease. A status read need not block it.
+        activity.interactive()
+            && !activity.registration_edit
+            && self.background_transfer.is_none()
+            && (kind == SyncKind::Push || activity.quiet())
+            && self.inspection().is_some_and(|i| i.operation.is_none())
+    }
+
     pub(super) fn repository_toolbar_actions(
         &self,
         enabled: bool,
@@ -953,6 +1151,7 @@ impl Shell {
                 .into_any_element();
         }
         let kind = primary_sync(&inspection.status);
+        let active = enabled && self.sync_ready(kind);
         let tag_count = self.pending_local_tag_count();
         let review_tags = kind == SyncKind::Fetch && tag_count > 0;
         let tag_detail = if tag_count == 1 {
@@ -1063,97 +1262,75 @@ impl Shell {
             .min_w_0()
             .flex_shrink(1.)
             .child(
-                toolbar_action_slot()
-                    .child(
-                        toolbar_action_button(
+                toolbar_action_slot().child(
+                    toolbar_action_button(
+                        if review_tags {
+                            "publish-local-tags"
+                        } else {
+                            sync_action_id(kind)
+                        },
+                        icon,
+                        &title,
+                        &last_fetched,
+                        active,
+                        false,
+                        busy,
+                        colors,
+                        cx.listener(move |this, _, window, cx| {
                             if review_tags {
-                                "publish-local-tags"
+                                this.open_pending_tags(None, window, cx);
                             } else {
-                                sync_action_id(kind)
-                            },
-                            icon,
-                            &title,
-                            &last_fetched,
-                            active,
-                            false,
-                            busy,
-                            colors,
-                            cx.listener(move |this, _, window, cx| {
-                                if review_tags {
-                                    this.open_pending_tags(None, window, cx);
-                                } else {
-                                    this.sync(kind, None, window, cx);
-                                }
-                            }),
-                        )
-                        .when(busy.is_none() && (ahead > 0 || behind > 0), |button| {
-                            button.child(
-                                div()
-                                    .id("ahead-behind")
-                                    .flex_none()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(2.))
-                                    .px(px(6.))
-                                    .py(px(1.))
-                                    .rounded_full()
-                                    .bg(colors.toolbar_hover)
-                                    .type_small()
-                                    .when(behind > 0, |pill| {
-                                        pill.child(text!(behind.to_string())).child(
-                                            octicon(Octicon::ARROW_DOWN, colors.toolbar_text)
-                                                .size(px(12.)),
-                                        )
-                                    })
-                                    .when(ahead > 0, |pill| {
-                                        pill.child(text!(ahead.to_string())).child(
-                                            octicon(Octicon::ARROW_UP, colors.toolbar_text)
-                                                .size(px(12.)),
-                                        )
-                                    }),
-                            )
-                        })
-                        .when(busy.is_none() && tag_count > 0 && !review_tags, |button| {
-                            button.child(
-                                div()
-                                    .flex_none()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(2.))
-                                    .px(px(6.))
-                                    .py(px(1.))
-                                    .rounded_full()
-                                    .bg(colors.toolbar_hover)
-                                    .type_small()
-                                    .child(text!(tag_count.to_string()))
-                                    .child(
-                                        octicon(Octicon::TAG, colors.toolbar_text).size(px(12.)),
-                                    ),
-                            )
-                        })
-                        .aria_description(tracking)
-                        .debug_selector(|| "sync-button".to_owned())
-                        .w_full()
-                        // Its text ends before the cancel button.
-                        .when(self.sync_operation.is_some(), |button| {
-                            button.pr(px(crate::controls::TOOLBAR_CANCEL_WIDTH))
+                                this.sync(kind, None, window, cx);
+                            }
                         }),
                     )
-                    .when_some(self.sync_operation.as_ref(), |button, (_, token)| {
-                        button.child(crate::controls::toolbar_cancel(
-                            "cancel-sync",
-                            "Cancel sync",
-                            enabled && !token.is_cancelled(),
-                            colors,
-                            cx.listener(|this, _, _, cx| {
-                                if let Some((_, token)) = &this.sync_operation {
-                                    token.cancel();
-                                    this.notice = Some("Cancelling synchronization…".into());
-                                    cx.notify();
-                                }
-                            }),
-                        ))
-                    }),
+                    .when(busy.is_none() && (ahead > 0 || behind > 0), |button| {
+                        button.child(
+                            div()
+                                .id("ahead-behind")
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .gap(px(2.))
+                                .px(px(6.))
+                                .py(px(1.))
+                                .rounded_full()
+                                .bg(colors.toolbar_hover)
+                                .type_small()
+                                .when(behind > 0, |pill| {
+                                    pill.child(text!(behind.to_string())).child(
+                                        octicon(Octicon::ARROW_DOWN, colors.toolbar_text)
+                                            .size(px(12.)),
+                                    )
+                                })
+                                .when(ahead > 0, |pill| {
+                                    pill.child(text!(ahead.to_string())).child(
+                                        octicon(Octicon::ARROW_UP, colors.toolbar_text)
+                                            .size(px(12.)),
+                                    )
+                                }),
+                        )
+                    })
+                    .when(busy.is_none() && tag_count > 0 && !review_tags, |button| {
+                        button.child(
+                            div()
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .gap(px(2.))
+                                .px(px(6.))
+                                .py(px(1.))
+                                .rounded_full()
+                                .bg(colors.toolbar_hover)
+                                .type_small()
+                                .child(text!(tag_count.to_string()))
+                                .child(octicon(Octicon::TAG, colors.toolbar_text).size(px(12.))),
+                        )
+                    })
+                    .aria_description(tracking)
+                    .debug_selector(|| "sync-button".to_owned())
+                    .w_full(),
+                ),
             )
             // Desktop tells screen readers which transfer runs, in a live region off the screen.
             .children(busy.map(|_| {
@@ -1235,7 +1412,7 @@ impl Shell {
                         } else {
                             kind.label()
                         },
-                        active && available,
+                        self.sync_ready(kind) && available,
                         colors,
                         cx.listener(move |this, _, window, cx| {
                             this.sync(kind, None, window, cx);
@@ -1281,13 +1458,21 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.activity().quiet() {
+        if !self.sync_ready(kind) {
             return;
         }
         let Some(inspection) = self.inspection() else {
             return;
         };
         let expected = inspection.status.clone();
+        if kind == SyncKind::Pull
+            && !expected.changes.is_empty()
+            && expected.branch.is_some()
+            && inspection.operation.is_none()
+        {
+            self.confirm_local(LocalAction::Stash{include_untracked:true},"Pull needs a clean worktree. Stash the tracked and untracked changes, then choose Pull again. Existing stashes are kept.".into(),window,cx);
+            return;
+        }
         if kind.is_push() {
             self.push_recovery = None;
         }
@@ -1354,7 +1539,10 @@ impl Shell {
                         shell.notice = None;
                         shell.start_sync(registration, expected, review, window, cx);
                     }
-                    Err(error) => shell.notify_error(error),
+                    Err(error) => {
+                        shell.notify_error(error);
+                        shell.resume_refresh(window, cx);
+                    }
                 }
                 cx.notify();
             });
@@ -1386,7 +1574,7 @@ impl Shell {
     }
 
     pub(super) fn open_remotes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(registration) = self.active.and_then(|id| self.registration(id)).cloned() else {
+        let Some(registration) = self.dialog_repository().cloned() else {
             return;
         };
         let access = &self.services.repositories;
@@ -1396,7 +1584,7 @@ impl Shell {
             cancel.cancel();
         }
         self.dialog.remote_inventory = None;
-        self.remote_preferences = None;
+        self.dialog.sync_preferences = None;
         if self.overlay != Some(Overlay::Remotes) {
             self.settings_tab = repository_settings::SettingsTab::Remote;
             self.ignore.original = None;
@@ -1411,19 +1599,126 @@ impl Shell {
                     (
                         service.remote_inventory(&registration, &worker_cancel),
                         preferences,
+                        service
+                            .local_author(&registration, &worker_cancel)
+                            .and_then(|local| {
+                                service
+                                    .global_identity(&worker_cancel)
+                                    .map(|global| (local, global))
+                            })
+                            .map_err(|e| e.message),
                     )
                 })
                 .await;
-            let _ = weak.update_in(cx, |shell, _, cx| {
-                if shell.active == Some(repository) && shell.overlay == Some(Overlay::Remotes) {
+            let _ = weak.update_in(cx, |shell, window, cx| {
+                if shell
+                    .dialog_repository()
+                    .is_some_and(|r| r.id == repository)
+                    && shell.overlay == Some(Overlay::Remotes)
+                {
+                    if shell.dialog.author_draft.is_none() {
+                        shell.dialog.author_draft = Some(result.2.map(|(local, global)| {
+                            super::repository_settings::AuthorDraft::new(local, global, window, cx)
+                        }));
+                    }
+                    shell.dialog.origin_draft = None;
+                    if let Ok(inventory) = &result.0
+                        && !inventory.has_rewrites
+                        && let Some(origin) = inventory
+                            .remotes
+                            .iter()
+                            .find(|remote| remote.name == "origin")
+                        && let [address] = origin.fetch_urls.as_slice()
+                    {
+                        let input =
+                            cx.new(|cx| InputState::new(window, cx).default_value(address.clone()));
+                        let subscription =
+                            cx.subscribe(&input, |_, _, _: &InputEvent, cx| cx.notify());
+                        shell.dialog.origin_draft = Some((address.clone(), input, subscription));
+                    }
                     shell.dialog.remote_inventory = Some(result.0.map_err(String::from));
-                    shell.remote_preferences = result.1;
+                    shell.dialog.sync_preferences = result.1;
                     shell.dialog.remote_task.take();
                     cx.notify();
                 }
             });
         });
         self.dialog.remote_task = Some((task, cancel));
+    }
+
+    pub(super) fn origin_panel(&self, colors: Palette, cx: &Context<Self>) -> gpui::AnyElement {
+        let Some(Ok(inventory)) = &self.dialog.remote_inventory else {
+            return self.remotes_view(colors, cx);
+        };
+        let active = self
+            .dialog_repository()
+            .is_some_and(|r| Some(r.id) == self.active);
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(div().type_strong().child(text!("Remote")));
+        if let Some((_, input, _)) = &self.dialog.origin_draft {
+            body = body.child(
+                crate::controls::field("Primary remote repository (origin)", colors).child(
+                    crate::controls::text_input(input, colors)
+                        .aria_label("Primary remote repository (origin)"),
+                ),
+            );
+        } else if inventory.remotes.is_empty() {
+            body = body
+                .child(text!("This repository has not been published."))
+                .child(button(
+                    "settings-publish",
+                    "Publish repository",
+                    active && self.services.github.is_some(),
+                    colors,
+                    cx.listener(|this, _, window, cx| {
+                        this.dismiss(window, cx);
+                        this.open_github_publication(window, cx);
+                    }),
+                ));
+        } else {
+            body = body.child(text!(
+                "Review individual URLs and remote mappings in Advanced settings."
+            ));
+        }
+        body.child(crate::controls::link_button(
+            "advanced-remotes",
+            if self.dialog.advanced_repository {
+                "Hide advanced settings"
+            } else {
+                "Advanced settings"
+            },
+            active,
+            colors,
+            cx.listener(|this, _, _, cx| {
+                this.dialog.advanced_repository = !this.dialog.advanced_repository;
+                cx.notify();
+            }),
+        ))
+        .when(active && self.dialog.advanced_repository, |body| {
+            body.child(self.remotes_view(colors, cx))
+        })
+        .into_any_element()
+    }
+
+    pub(super) fn review_origin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((previous, input, _)) = &self.dialog.origin_draft else {
+            return;
+        };
+        let next = input.read(cx).value().trim().to_owned();
+        if next.is_empty() || next == *previous {
+            return;
+        }
+        self.preview_remote_edit(
+            RemoteEdit::SetFetch {
+                name: "origin".into(),
+                peer: next.into(),
+            },
+            window,
+            cx,
+        );
     }
 
     pub(super) fn remotes_view(&self, colors: Palette, cx: &Context<Self>) -> gpui::AnyElement {
@@ -1495,7 +1790,7 @@ impl Shell {
                     .child(div().min_w_0().child(text!(tracking)))
                     .child(refresh),
             )
-            .when_some(self.remote_preferences, |panel, preferences| {
+            .when_some(self.dialog.sync_preferences, |panel, preferences| {
                 panel.child(section_heading("Sync", colors)).child(div().flex().flex_col().gap_2()
                     .child(sync_option(
                         "push-after-commit",

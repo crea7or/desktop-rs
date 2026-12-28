@@ -55,26 +55,50 @@ pub(super) fn repository_destination(
     Ok(parent.join(name))
 }
 
+include!("templates_generated.rs");
+
 pub(super) struct CreateExtras {
+    _name_subscription: Subscription,
     name: Entity<InputState>,
     description: Entity<InputState>,
     ignore: Entity<TextareaState>,
     holder: Entity<InputState>,
+    email: String,
     year: Entity<InputState>,
 }
 
 impl CreateExtras {
     pub(super) fn new(window: &mut Window, cx: &mut Context<Shell>) -> Self {
+        let name = cx.new(|cx| InputState::new(window, cx).placeholder("repository name"));
+        let subscription =
+            cx.subscribe_in(&name, window, |shell, _, event: &InputEvent, window, cx| {
+                if shell.overlay == Some(Overlay::CreateLocal)
+                    && matches!(event, InputEvent::PressEnter { .. })
+                {
+                    shell.confirm_dialog(window, cx);
+                }
+                cx.notify();
+            });
         Self {
-            name: cx.new(|cx| InputState::new(window, cx).placeholder("repository name")),
+            name,
+            _name_subscription: subscription,
             description: cx.new(|cx| InputState::new(window, cx)),
             ignore: cx.new(|cx| {
                 TextareaState::new(window, cx)
                     .rows(2)
                     .placeholder("Optional .gitignore rules")
             }),
+            email: String::new(),
             holder: cx.new(|cx| InputState::new(window, cx).placeholder("Copyright holder")),
-            year: cx.new(|cx| InputState::new(window, cx).placeholder("Year")),
+            year: cx.new(|cx| {
+                InputState::new(window, cx).default_value(
+                    crate::time::month(crate::time::now())
+                        .split_whitespace()
+                        .last()
+                        .unwrap_or_default()
+                        .to_owned(),
+                )
+            }),
         }
     }
 }
@@ -320,7 +344,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let access = &self.services.repositories;
-        let Some(registration) = self.active.and_then(|id| self.registration(id)).cloned() else {
+        let Some(registration) = self.dialog_repository().cloned() else {
             return;
         };
         let service = access.service.clone();
@@ -387,6 +411,46 @@ impl Shell {
         self.create_in_existing = false;
         self.create_extras = CreateExtras::new(window, cx);
         self.open(Overlay::CreateLocal, window, cx);
+        let parent = self.default_repository_folder();
+        self.search
+            .update(cx, |field, cx| field.set_value(parent, window, cx));
+        let service = self.services.repositories.service.clone();
+        let worker = cx.background_spawn(async move {
+            let token = CancelToken::default();
+            (
+                service.initial_branch(&token),
+                service.global_identity(&token),
+            )
+        });
+        self.dialog.initial_branch_task = Some(cx.spawn_in(window, async move |weak, cx| {
+            let (branch, author) = worker.await;
+            if let Ok((name, email)) = author {
+                let _ = weak.update_in(cx, |shell, window, cx| {
+                    if shell.overlay == Some(Overlay::CreateLocal)
+                        && shell.create_extras.holder.read(cx).value().is_empty()
+                    {
+                        shell
+                            .create_extras
+                            .holder
+                            .update(cx, |field, cx| field.set_value(name, window, cx));
+                        shell.create_extras.email = email;
+                    }
+                });
+            }
+            if let Ok(branch) = branch
+                && !branch.is_empty()
+            {
+                let _ = weak.update_in(cx, |shell, window, cx| {
+                    if shell.overlay == Some(Overlay::CreateLocal)
+                        && shell.local_optional.read(cx).value() == "main"
+                    {
+                        shell
+                            .local_optional
+                            .update(cx, |input, cx| input.set_value(branch, window, cx));
+                    }
+                });
+            }
+        }));
         // Desktop focuses the name first.
         let name = self.create_extras.name.focus_handle(cx);
         window.focus(&name, cx);
@@ -395,6 +459,81 @@ impl Shell {
     /// Desktop's "Create a new repository" dialog (`app/src/ui/add-repository`): a name and
     /// the parent folder (Desktop's RepositoryPath), a description for the README, plus the
     /// port's initial branch and existing-folder option.
+    fn template_selector(&self, license: bool, colors: Palette, cx: &Context<Self>) -> gpui::Div {
+        let (key, label, index, choices) = if license {
+            (
+                "license-template",
+                "License",
+                self.dialog.license_template,
+                LICENSE_TEMPLATES
+                    .iter()
+                    .map(|(name, _)| *name)
+                    .collect::<Vec<_>>(),
+            )
+        } else {
+            (
+                "ignore-template",
+                "Git ignore",
+                self.dialog.ignore_template,
+                IGNORE_TEMPLATES.iter().map(|(name, _)| *name).collect(),
+            )
+        };
+        let open = self.dialog.template_menu == Some(license);
+        let weak = cx.weak_entity();
+        let toggle = std::rc::Rc::new(move |_: &mut Window, cx: &mut App| {
+            let _ = weak.update(cx, |this, cx| {
+                this.dialog.template_menu = (!open).then_some(license);
+                cx.notify();
+            });
+        });
+        crate::controls::field(label, colors).child(
+            div()
+                .relative()
+                .flex()
+                .child(
+                    crate::controls::select_box(
+                        key,
+                        label,
+                        choices[index],
+                        open,
+                        true,
+                        colors,
+                        toggle,
+                    )
+                    .flex_1(),
+                )
+                .when(open, |row| {
+                    row.child(crate::controls::select_options(
+                        colors,
+                        choices
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, label)| {
+                                button(
+                                    (key, i),
+                                    label,
+                                    true,
+                                    colors,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.dialog.template_menu = None;
+                                        if license {
+                                            this.dialog.license_template = i;
+                                        } else {
+                                            this.dialog.ignore_template = i;
+                                        }
+                                        cx.notify();
+                                    }),
+                                )
+                                .role(Role::ListBoxOption)
+                                .aria_selected(index == i)
+                                .into_any_element()
+                            })
+                            .collect::<Vec<_>>(),
+                    ))
+                }),
+        )
+    }
+
     pub(super) fn create_local_view(
         &self,
         colors: Palette,
@@ -470,6 +609,21 @@ impl Shell {
                 ),
             )
             .child(option(
+                "create-readme",
+                "Initialize this repository with a README",
+                self.create_readme,
+                |this| this.create_readme = !this.create_readme,
+            ))
+            .child(self.template_selector(false,colors,cx))
+            .when(self.dialog.ignore_template==IGNORE_TEMPLATES.len()-1,|form|form.child(
+                field("Custom rules",colors).child(crate::controls::text_area(&self.create_extras.ignore,colors).aria_label("Git ignore rules"))
+            ))
+            .child(self.template_selector(true,colors,cx))
+            .child(crate::controls::link_button("create-advanced",if self.dialog.advanced_repository{"Hide advanced options"}else{"Advanced options"},true,colors,cx.listener(|this,_,_,cx|{
+                this.dialog.advanced_repository = !this.dialog.advanced_repository;
+                cx.notify();
+            })))
+            .when(self.dialog.advanced_repository || self.create_in_existing,|form|form.child(option(
                 "create-in-existing",
                 "Initialize an existing folder",
                 self.create_in_existing,
@@ -478,20 +632,9 @@ impl Shell {
             .child(
                 field("Initial branch", colors)
                     .child(crate::controls::text_input(&self.local_optional, colors).aria_label("Initial branch")),
-            )
-            .child(option(
-                "create-readme",
-                "Initialize this repository with a README",
-                self.create_readme,
-                |this| this.create_readme = !this.create_readme,
             ))
-            .child(
-                field("Git ignore", colors).child(
-                    crate::controls::text_area(&self.create_extras.ignore, colors).aria_label("Git ignore rules"),
-                ),
-            )
-            .child(
-                field("License (MIT)", colors)
+            .when(self.dialog.license_template!=0 && self.dialog.advanced_repository,|form|form.child(
+                field("License attribution", colors)
                     .child(
                         div()
                             .flex()
@@ -499,43 +642,77 @@ impl Shell {
                             .child(
                                 div().flex_1().child(
                                     crate::controls::text_input(&self.create_extras.holder, colors)
-                                        .aria_label("MIT copyright holder"),
+                                        .aria_label("License copyright holder"),
                                 ),
                             )
                             .child(
                                 div().w(px(90.)).child(
                                     crate::controls::text_input(&self.create_extras.year, colors)
-                                        .aria_label("MIT copyright year"),
+                                        .aria_label("License copyright year"),
                                 ),
                             ),
                     )
                     .child(hint(
-                        "Fill in the holder and year to add an MIT license; leave both empty for none.",
+                        "Enter the copyright holder and year.",
                         colors,
                     )),
-            )
+            ))
             .into_any_element()
     }
 
     /// Desktop's Choose… beside Local path: picks the parent folder.
-    fn choose_create_parent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn choose_create_parent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let result = cx.prompt_for_paths(gpui::PathPromptOptions {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("Choose the new repository's parent folder".into()),
+            prompt: Some(
+                if self.overlay == Some(Overlay::AddLocal) {
+                    "Choose a folder"
+                } else {
+                    "Choose the new repository's parent folder"
+                }
+                .into(),
+            ),
         });
         self.local_task = Some(cx.spawn_in(window, async move |weak, cx| {
             let result = result.await;
             let _ = weak.update_in(cx, |shell, window, cx| {
                 shell.local_task.take();
-                if shell.overlay != Some(Overlay::CreateLocal) || shell.quitting {
+                if !matches!(
+                    shell.overlay,
+                    Some(Overlay::CreateLocal | Overlay::AddLocal | Overlay::CreateWorktree)
+                ) || shell.quitting
+                {
                     return;
                 }
                 match result {
                     Ok(Ok(Some(paths))) => {
                         if let Some(path) = paths.first() {
-                            let path = path.to_string_lossy().into_owned();
+                            let destination = if shell.overlay == Some(Overlay::CreateWorktree) {
+                                let name = shell
+                                    .dialog
+                                    .existing_branch
+                                    .as_ref()
+                                    .and_then(|r| r.name.rsplit('/').next())
+                                    .map(str::to_owned)
+                                    .unwrap_or_else(|| {
+                                        shell.local_optional.read(cx).value().trim().to_owned()
+                                    });
+                                if desktop_core::valid_clone_folder_name(&name) {
+                                    path.join(name)
+                                } else {
+                                    path.clone()
+                                }
+                            } else {
+                                path.clone()
+                            };
+                            if shell.overlay == Some(Overlay::CreateWorktree) {
+                                shell.dialog.worktree_parent = path.clone();
+                                shell.dialog.inferred_destination =
+                                    destination.to_string_lossy().into_owned();
+                            }
+                            let path = destination.to_string_lossy().into_owned();
                             shell
                                 .search
                                 .update(cx, |field, cx| field.set_value(path, window, cx));
@@ -575,16 +752,20 @@ impl Shell {
         };
         let holder = self.create_extras.holder.read(cx).value().trim().to_owned();
         let year = self.create_extras.year.read(cx).value().trim().to_owned();
-        let license = if holder.is_empty() && year.is_empty() {
+        let license = if self.dialog.license_template == 0 {
             None
         } else {
             let Ok(year) = year.parse::<u16>() else {
-                self.dismiss(window, cx);
-                self.notice = Some("Enter a four-digit copyright year for the MIT license.".into());
+                self.notice = Some("Enter a four-digit copyright year for the license.".into());
                 cx.notify();
                 return;
             };
-            Some(desktop_core::LicenseTemplate::Mit { year, holder })
+            Some(desktop_core::LicenseTemplate::Catalog {
+                body: LICENSE_TEMPLATES[self.dialog.license_template].1,
+                year,
+                holder,
+                email: self.create_extras.email.clone(),
+            })
         };
         let request = desktop_core::CreateRepository {
             path,
@@ -599,11 +780,14 @@ impl Shell {
                 .value()
                 .trim()
                 .to_owned(),
-            ignore_rules: self.create_extras.ignore.read(cx).value().to_string(),
+            ignore_rules: if self.dialog.ignore_template == IGNORE_TEMPLATES.len() - 1 {
+                self.create_extras.ignore.read(cx).value().to_string()
+            } else {
+                IGNORE_TEMPLATES[self.dialog.ignore_template].1.to_owned()
+            },
             license,
             initial_commit: !self.create_in_existing,
         };
-        self.dismiss(window, cx);
         self.notice = Some("Creating local repository…".into());
         let worker =
             cx.background_spawn(
@@ -615,6 +799,9 @@ impl Shell {
                 shell.local_task.take();
                 match result {
                     Ok((registration, remaining)) => {
+                        if shell.overlay == Some(Overlay::CreateLocal) {
+                            shell.dismiss(window, cx);
+                        }
                         let id = registration.id;
                         shell.remember_registration(registration);
                         shell.load(id, window, cx);
@@ -643,6 +830,7 @@ impl Shell {
         !matches!(self.settings.value(Key::ReviewCommits), Value::Toggle(true))
             && !(hidden && self.settings.value(Key::PromptFilteredCommit) == Value::Toggle(true))
             && !intent.amend
+            && !intent.bypass_hooks
             && matches!(
                 &intent.selection,
                 CommitSelection::Working {
@@ -861,6 +1049,14 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.draft(cx).before_amend.as_ref().is_some_and(|(id, _)| {
+            self.inspection().and_then(|i| i.status.head.as_ref()) != Some(id)
+        }) {
+            self.notice =
+                Some("The latest commit changed. Stop amending and review the new tip.".into());
+            cx.notify();
+            return;
+        }
         let Some(inspection) = self.inspection() else {
             return;
         };
@@ -1007,7 +1203,14 @@ impl Shell {
                 !hidden.is_empty(),
             )
         };
+        let bypass_hooks = self.draft(cx).bypass_hooks;
+        let detail = if bypass_hooks {
+            format!("{detail}\n\nSkip pre-commit and commit-msg hooks for this commit.")
+        } else {
+            detail
+        };
         let intent = CommitIntent {
+            bypass_hooks,
             attribution: None,
             summary,
             body,
@@ -1042,7 +1245,7 @@ impl Shell {
         if self.activity().busy() {
             return;
         }
-        let Some(inspection) = self.inspection() else {
+        let Some(inspection) = self.dialog_inspection() else {
             return;
         };
         if let Some(operation) = &inspection.operation
@@ -1066,13 +1269,45 @@ impl Shell {
             cx.notify();
             return;
         }
-        let Some(registration) = self.active.and_then(|id| self.registration(id)).cloned() else {
+        let Some(registration) = self.dialog_repository().cloned() else {
             return;
         };
         let request = LocalRequest {
             expected: inspection.status.clone(),
             action,
         };
+        if matches!(request.action, LocalAction::Detach(_))
+            && request.expected.changes.is_empty()
+            && self.settings.value(Key::PromptCheckoutCommit) == Value::Toggle(false)
+            || matches!(request.action, LocalAction::DropStash(_))
+                && self.settings.value(Key::PromptDiscardStash) == Value::Toggle(false)
+        {
+            self.execute_local_request(registration, request, window, cx);
+            return;
+        }
+        if matches!(
+            request.action,
+            LocalAction::SwitchBranch {
+                carry_changes: false,
+                ..
+            }
+        ) && request.expected.changes.is_empty()
+        {
+            self.execute_local_request(registration, request, window, cx);
+            return;
+        }
+        if matches!(
+            self.overlay,
+            Some(Overlay::CreateTag | Overlay::CreateBranch | Overlay::RenameBranch)
+        ) && matches!(
+            request.action,
+            LocalAction::CreateTag { .. }
+                | LocalAction::CreateAndSwitch { .. }
+                | LocalAction::RenameBranch { .. }
+        ) {
+            self.execute_local_request(registration, request, window, cx);
+            return;
+        }
         if matches!(
             request.action,
             LocalAction::Commit(_)
@@ -1180,7 +1415,8 @@ impl Shell {
                                     ));
                                 }
                             }
-                            if promised && shell.commits_without_review(&request.action, hides) {
+                            let recoverable = !hides && matches!(&request.action,LocalAction::DiscardFiles{paths,source:desktop_core::DiscardSource::Index,..} if paths.len()==1 && paths == &request.expected.changes && !request.expected.changes[0].is_staged());
+                            if (recoverable && shell.settings.value(Key::PromptDiscard)==Value::Toggle(false)) || promised && shell.commits_without_review(&request.action, hides) {
                                 shell.execute_local_request(registration, request, window, cx);
                             } else {
                                 shell.show_local_confirmation(
@@ -1285,24 +1521,136 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let detail = if self.active != Some(registration.id) {
+            format!("{}\n\n{detail}", registration.path.display())
+        } else {
+            detail
+        };
         self.open(Overlay::ConfirmLocal, window, cx);
+        self.dialog.suppress_prompt = false;
         self.dialog.local_confirmation = Some((registration, request, detail));
         cx.notify();
     }
 
-    pub(super) fn local_confirmation_view(&self) -> gpui::AnyElement {
+    fn suppressible_prompt(&self) -> Option<Key> {
+        let (_, request, _) = self.dialog.local_confirmation.as_ref()?;
+        match &request.action {
+            LocalAction::DiscardFiles {
+                paths,
+                source: desktop_core::DiscardSource::Index,
+                ..
+            } if paths.len() == 1
+                && request.expected.changes.len() == 1
+                && !request.expected.changes[0].is_staged() =>
+            {
+                Some(Key::PromptDiscard)
+            }
+            LocalAction::DropStash(_) => Some(Key::PromptDiscardStash),
+            LocalAction::Detach(_) if request.expected.changes.is_empty() => {
+                Some(Key::PromptCheckoutCommit)
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn local_confirmation_view(
+        &self,
+        colors: Palette,
+        cx: &Context<Self>,
+    ) -> gpui::AnyElement {
+        if let Some((_, request, _)) = &self.dialog.local_confirmation
+            && !request.expected.changes.is_empty()
+            && let LocalAction::SwitchBranch {
+                branch,
+                carry_changes: true,
+            }
+            | LocalAction::StashAndSwitch(branch) = &request.action
+        {
+            let current = request
+                .expected
+                .branch
+                .as_deref()
+                .unwrap_or("the current HEAD");
+            let name = branch.name.trim_start_matches("refs/heads/");
+            let carry = matches!(request.action, LocalAction::SwitchBranch { .. });
+            return div().id("switch-strategy").role(Role::RadioGroup).aria_label("Uncommitted changes")
+                .flex().flex_col().gap_3()
+                .child(text!(format!("You have changes on {current}. Where should they go?")))
+                .children([(false,format!("Leave my changes on {current}")),(true,format!("Bring my changes to {name}"))].map(|(bring,label)|{
+                    let target=branch.clone();
+                    crate::controls::radio(("switch-choice",bring as usize),label,carry==bring,true,colors,
+                        cx.listener(move |this,_,_,cx|{
+                            if let Some((_,request,_))=&mut this.dialog.local_confirmation{
+                                request.action=if bring{LocalAction::SwitchBranch{branch:target.clone(),carry_changes:true}}else{LocalAction::StashAndSwitch(target.clone())};
+                                cx.notify();
+                            }
+                        }))
+                }))
+                .child(text!(if carry {"Git will stop if switching would overwrite your changes."} else {"Tracked and untracked changes will be saved in Stashes before switching. Existing stashes are kept."}))
+                .into_any_element();
+        }
         div()
             .when_some(
                 self.dialog.local_confirmation.as_ref(),
                 |panel, (_, _, detail)| panel.child(text!(detail.clone())),
             )
+            .flex()
+            .flex_col()
+            .gap_3()
+            .when(self.suppressible_prompt().is_some(), |panel| {
+                panel.child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .items_center()
+                        .child(crate::controls::checkbox(
+                            "skip-prompt",
+                            "Do not ask again for this kind of change",
+                            if self.dialog.suppress_prompt {
+                                Toggled::True
+                            } else {
+                                Toggled::False
+                            },
+                            true,
+                            colors,
+                            cx.listener(|this, _, _, cx| {
+                                this.dialog.suppress_prompt = !this.dialog.suppress_prompt;
+                                cx.notify();
+                            }),
+                        ))
+                        .child(
+                            div()
+                                .id("skip-prompt-label")
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.dialog.suppress_prompt = !this.dialog.suppress_prompt;
+                                    cx.notify();
+                                }))
+                                .child(gpui::Text::new_inaccessible(
+                                    "Do not ask again for this kind of change".into(),
+                                )),
+                        ),
+                )
+            })
             .into_any_element()
     }
 
     pub(super) fn execute_local(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dialog.suppress_prompt
+            && let Some(key) = self.suppressible_prompt()
+        {
+            self.settings.set(key, Value::Toggle(false));
+            self.queue_save(window, cx);
+        }
         let Some((registration, request, _)) = self.dialog.local_confirmation.take() else {
             return;
         };
+        if self.registration(registration.id) != Some(&registration) {
+            self.dismiss(window, cx);
+            self.notice =
+                Some("Repository changed. Open it again before applying this action.".into());
+            return;
+        }
         self.execute_local_request(registration, request, window, cx);
     }
 
@@ -1351,7 +1699,23 @@ impl Shell {
             CancelToken::default()
         };
         // Work started without a dialog of its own leaves the focus, and any other dialog, alone.
-        if operation.is_none() || self.overlay == Some(Overlay::ConfirmLocal) {
+        let reference_form = self
+            .overlay
+            .filter(|overlay| {
+                matches!(
+                    overlay,
+                    Overlay::CreateTag | Overlay::CreateBranch | Overlay::RenameBranch
+                )
+            })
+            .and_then(|overlay| {
+                self.dialog
+                    .reference_draft
+                    .as_ref()
+                    .map(|draft| (overlay, draft.token.clone()))
+            });
+        if reference_form.is_none()
+            && (operation.is_none() || self.overlay == Some(Overlay::ConfirmLocal))
+        {
             self.dismiss(window, cx);
         }
         self.assisted_apply_cancel = assisted.as_ref().map(|_| cancel.clone());
@@ -1425,9 +1789,15 @@ impl Shell {
                 true,
             )),
             LocalAction::ChangeRemoteRef(review) => match &review.edit {
-                desktop_core::RemoteRefEdit::PublishTag { tag, .. } => {
-                    Some((tag.name.clone(), tag.object.as_str().to_owned(), false))
-                }
+                desktop_core::RemoteRefEdit::PublishTag { tag, .. } => Some((
+                    tag.name.clone(),
+                    tag.tag_commit
+                        .as_ref()
+                        .unwrap_or(&tag.object)
+                        .as_str()
+                        .to_owned(),
+                    false,
+                )),
                 _ => None,
             },
             _ => None,
@@ -1511,6 +1881,17 @@ impl Shell {
                     result,
                     LocalOutcome::Applied(_) | LocalOutcome::Undone { .. }
                 );
+                if succeeded
+                    && let Some((overlay, form)) = reference_form
+                    && shell.overlay == Some(overlay)
+                    && shell
+                        .dialog
+                        .reference_draft
+                        .as_ref()
+                        .is_some_and(|draft| Arc::ptr_eq(&draft.token, &form))
+                {
+                    shell.dismiss(window, cx);
+                }
                 shell.notice = Some(
                     match result {
                         LocalOutcome::Applied(message) => {
@@ -1660,18 +2041,6 @@ impl Shell {
         });
     }
 
-    pub(super) fn open_tools_at_commit(
-        &mut self,
-        id: &ObjectId,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.open_local_tools(window, cx);
-        self.local_optional.update(cx, |field, cx| {
-            field.set_value(id.as_str().to_owned(), window, cx)
-        });
-    }
-
     pub(super) fn preview_switch(
         &mut self,
         branch: desktop_core::Reference,
@@ -1683,6 +2052,12 @@ impl Shell {
             .name
             .strip_prefix("refs/heads/")
             .unwrap_or(&branch.name);
+        if carry_changes {
+            match self.settings.value(Key::UncommittedStrategy) {
+                Value::Strategy(UncommittedStrategy::Move) => {}
+                _ => return self.preview_stash_switch(branch, window, cx),
+            }
+        }
         let detail = if carry_changes {
             format!("Switch to {name} and carry working changes if Git can keep them.")
         } else {
@@ -2120,7 +2495,12 @@ impl Shell {
             .into_any_element()
     }
 
-    fn open_stash_files(&mut self, stash: ObjectId, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open_stash_files(
+        &mut self,
+        stash: ObjectId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(registration) = self.active.and_then(|id| self.registration(id)).cloned() else {
             return;
         };

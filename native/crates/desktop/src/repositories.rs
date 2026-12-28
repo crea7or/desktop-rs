@@ -338,6 +338,10 @@ fn failed(error: impl std::fmt::Display) -> desktop_core::ServiceError {
 }
 
 impl RepositoryReads for GitRepositories {
+    fn initial_branch(&self, cancel: &CancelToken) -> Result<String, desktop_core::ServiceError> {
+        Ok(self.git.initial_branch(cancel)?)
+    }
+
     fn summary(
         &self,
         registration: &Registration,
@@ -373,6 +377,17 @@ impl RepositoryReads for GitRepositories {
             Ok::<_, Error>(self.git.list_worktrees(&worktree, cancel))
         })
         .map_err(desktop_core::ServiceError::from)?
+        .map_err(desktop_core::ServiceError::from)
+    }
+
+    fn local_author(
+        &self,
+        registration: &Registration,
+        cancel: &CancelToken,
+    ) -> Result<[Option<String>; 2], desktop_core::ServiceError> {
+        self.read_worktree(registration, cancel, |worktree| {
+            self.git.local_author(&worktree, cancel)
+        })
         .map_err(desktop_core::ServiceError::from)
     }
 
@@ -589,6 +604,14 @@ impl RepositoryReads for GitRepositories {
         .map_err(desktop_core::ServiceError::from)
     }
 
+    fn filter_watched_changes(
+        &self,
+        worktree: &Worktree,
+        change: RepositoryChange,
+    ) -> Option<RepositoryChange> {
+        self.git.filter_watched_changes(worktree, change)
+    }
+
     fn watch(
         &self,
         worktree: &Worktree,
@@ -607,6 +630,19 @@ impl RepositoryReads for GitRepositories {
     ) -> Result<HistoryPage, HistoryReadError> {
         self.read_worktree(registration, cancel, |worktree| {
             self.git.history_page(&worktree, cursor, cancel)
+        })
+        .map_err(history_error)
+    }
+
+    fn merge_conflicts(
+        &self,
+        rebase: bool,
+        registration: &Registration,
+        range: &ComparisonRange,
+        cancel: &CancelToken,
+    ) -> Result<Vec<String>, HistoryReadError> {
+        self.read_worktree(registration, cancel, |worktree| {
+            self.git.merge_conflicts(rebase, &worktree, range, cancel)
         })
         .map_err(history_error)
     }
@@ -695,6 +731,14 @@ impl desktop_core::HistoryGraph for GitRepositories {
 }
 
 impl LocalWrites for GitRepositories {
+    fn set_initial_branch(
+        &self,
+        name: &str,
+        cancel: &CancelToken,
+    ) -> Result<(), desktop_core::ServiceError> {
+        self.git.set_initial_branch(name, cancel).map_err(failed)
+    }
+
     fn set_global_identity(
         &self,
         name: &str,
@@ -894,11 +938,12 @@ impl LocalWrites for GitRepositories {
             {
                 return Err("The worktree moved. Review the destination again.".into());
             }
-            self.git.add_linked_worktree(
+            self.git.add_selected_worktree(
                 &current,
                 target,
                 &request.branch,
                 &request.base,
+                request.existing.as_ref(),
                 cancel,
             )?;
             Ok(target.to_path_buf())
@@ -975,11 +1020,17 @@ impl LocalWrites for GitRepositories {
         text: &str,
         cancel: &CancelToken,
     ) -> Result<(), desktop_core::ServiceError> {
-        self.read_worktree(registration, cancel, |worktree| {
-            Ok::<_, Error>(self.git.save_ignore_file(&worktree, original, text, cancel))
-        })
-        .map_err(desktop_core::ServiceError::from)?
-        .map_err(desktop_core::ServiceError::from)
+        let initial = self.known_worktree(registration, cancel)?;
+        let identity = Self::identities(&initial)?;
+        let owner = self.ownership.group(identity.1)?;
+        let _writer = owner.try_write().map_err(|_| Error::Busy)?;
+        let current = self.known_worktree(registration, cancel)?;
+        if current != initial || Self::identities(&current)? != identity {
+            return Err(Error::RegistrationChanged.into());
+        }
+        self.git
+            .save_ignore_file(&current, original, text, cancel)
+            .map_err(Into::into)
     }
 
     fn commit_attribution(
@@ -1107,7 +1158,15 @@ impl LocalWrites for GitRepositories {
                     &request.action,
                     LocalAction::ApplyConflictSuggestions(_)
                         | LocalAction::CheckoutTracking(_)
+                        | LocalAction::SetLocalAuthor { .. }
                         | LocalAction::CreateTag { .. }
+                        | LocalAction::DeleteTag(_)
+                        | LocalAction::CreateAndSwitch { .. }
+                        | LocalAction::SwitchBranch { .. }
+                        | LocalAction::StashAndSwitch(_)
+                        | LocalAction::ResumeOperation(_)
+                        | LocalAction::Merge(_)
+                        | LocalAction::Rebase { .. }
                         | LocalAction::ChangeRemoteRef(desktop_core::RemoteRefReview {
                             edit: desktop_core::RemoteRefEdit::PublishTag { .. },
                             ..

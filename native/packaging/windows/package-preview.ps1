@@ -52,6 +52,9 @@ try {
     New-Item -ItemType Directory -Path $payload | Out-Null
     Copy-Item -LiteralPath $exe -Destination (Join-Path $payload $NativeExecutable)
     Copy-Item -LiteralPath @($license, $notices) -Destination $payload
+    # Keep the template catalog's notice at the relative link in THIRD-PARTY.md.
+    $noticeDirectory = New-Item -ItemType Directory -Path (Join-Path $payload 'crates/ui/assets')
+    Copy-Item -LiteralPath (Join-Path $native 'crates/ui/assets/choosealicense-notice.txt') -Destination $noticeDirectory.FullName
     if ($DependencyInventory) {
         Copy-Item -LiteralPath $DependencyInventory -Destination (Join-Path $payload 'dependencies.json')
     }

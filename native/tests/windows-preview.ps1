@@ -181,7 +181,8 @@ try {
     $null = Control 'Commit description'
     Invoke-Control 'main' 'current-branch'
     Select-Control 'integration'
-    $null = Control 'Switch to integration and carry working changes if Git can keep them.'
+    $null = Control 'Leave my changes on main'
+    $null = Control 'Bring my changes to integration'
     Invoke-Control 'Cancel' 'dialog-close'
     $prefix = [Windows.Automation.AutomationElement]::NameProperty
     $visibleRows = @($window.FindAll($descendants, [Windows.Automation.Condition]::TrueCondition) |
@@ -215,7 +216,7 @@ try {
     Invoke-Control 'Save' 'save-preferences'
     Write-Output 'PASS changed theme in Options'
     Expand-Control 'File' 'menu-bar-file'
-    Invoke-Control 'Quit' 'menu-quit'
+    Invoke-Control 'Exit' 'menu-quit'
     $null = Control 'Quit Desktop Native?'
     Has-Exited (Start-Preview 'during-quit')
     Invoke-Control 'Cancel' 'dialog-close'
@@ -238,7 +239,7 @@ try {
     Invoke-Control 'Choose a recent repository.' 'choose-demo'
     Select-Control 'Example project'
     Expand-Control 'File' 'menu-bar-file'
-    Invoke-Control 'Quit' 'menu-quit'
+    Invoke-Control 'Exit' 'menu-quit'
     Has-Exited $restart
     if (@(Select-String -LiteralPath $log '^profile_owner_acquired$').Count -ne 2) {
         throw 'Abrupt owner recovery elected an unexpected number of owners.'

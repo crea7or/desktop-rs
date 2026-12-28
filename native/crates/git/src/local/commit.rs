@@ -383,10 +383,20 @@ impl Git {
                 .and_then(|id| ObjectId::parse(id, worktree.object_format))
                 .filter(|_| fields.next().is_none())
                 .ok_or("Reset here requires a linear range of ordinary commits.")?;
-            if !self.unpublished(worktree, expected, &next, cancel)? {
-                return Err(
-                    "Reset here requires unpublished commits on an untracked branch.".into(),
-                );
+            if expected.upstream.is_some() || worktree.shallow {
+                return Err("Reset requires an untracked branch with complete history.".into());
+            }
+            let current = format!("refs/heads/{branch}");
+            let refs = self.publication_refs(worktree, &next, cancel)?;
+            if let Some(other) = refs
+                .split(|byte| *byte == b'\n')
+                .find(|name| !name.is_empty() && *name != current.as_bytes())
+            {
+                let other = String::from_utf8_lossy(other);
+                return Err(format!(
+                    "Cannot reset because {} is also reachable from {other}.",
+                    next.short()
+                ));
             }
             removed_commits.push(next);
             next = parent;
@@ -568,6 +578,9 @@ impl Git {
         };
         let private = temp.path().join("index");
         let mut args = arguments(&["commit", "--cleanup=verbatim", "--file=-"]);
+        if intent.bypass_hooks {
+            args.push("--no-verify".into());
+        }
         if intent.sign_off {
             args.push("--signoff".into());
         }
@@ -1031,6 +1044,19 @@ impl Git {
             pathspec.push(0);
         }
         if !pathspec.is_empty() {
+            // Copying the index (or writing the baseline tree) advances its timestamp.
+            // Keep Git's racy-clean check for same-size edits within the original index
+            // timestamp, even if preparing the private index took several seconds.
+            if preserve.is_none() && original.is_some() {
+                let modified = fs::metadata(&index)
+                    .and_then(|metadata| metadata.modified())
+                    .map_err(|_| "Could not inspect the reviewed Git index.")?;
+                fs::OpenOptions::new()
+                    .write(true)
+                    .open(&private)
+                    .and_then(|file| file.set_modified(modified))
+                    .map_err(|_| "Could not preserve the private index timestamp.")?;
+            }
             private_command(
                 &arguments(&[
                     "--literal-pathspecs",

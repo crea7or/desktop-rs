@@ -19,7 +19,16 @@ pub struct CreateRepository {
 }
 
 pub enum LicenseTemplate {
-    Mit { year: u16, holder: String },
+    Catalog {
+        body: &'static str,
+        year: u16,
+        holder: String,
+        email: String,
+    },
+    Mit {
+        year: u16,
+        holder: String,
+    },
 }
 
 pub enum ToolLaunch {
@@ -71,6 +80,10 @@ pub enum LocalAction {
     CheckoutPullRequest(crate::PullCheckout),
     SetUpstream(crate::Reference),
     SetSyncPreferences(crate::SyncPreferences),
+    SetLocalAuthor {
+        previous: [Option<String>; 2],
+        author: Option<crate::IdentityPerson>,
+    },
     SetTransportTool(TransportTool),
     ConfigureLfs(LfsSetup),
     TrustSshHost(crate::SshHostReview),
@@ -86,6 +99,11 @@ pub enum LocalAction {
         paths: Vec<GitPath>,
         scope: IgnoreScope,
     },
+    CreateAndSwitch {
+        name: String,
+        start: ObjectId,
+        base: Option<Reference>,
+    },
     CreateBranch {
         name: String,
         start: ObjectId,
@@ -100,11 +118,16 @@ pub enum LocalAction {
         name: String,
     },
     DeleteBranch(Reference),
+    DeleteCurrentBranch {
+        branch: Reference,
+        target: Reference,
+    },
     PruneGitHubBranch {
         remote: crate::GitHubRemote,
         reviewed: crate::GitHubPruneCandidate,
     },
     Detach(ObjectId),
+    DeleteTag(Reference),
     CreateTag {
         name: String,
         commit: ObjectId,
@@ -402,6 +425,7 @@ pub struct StashFile {
 }
 
 pub struct CommitIntent {
+    pub bypass_hooks: bool,
     pub attribution: Option<CommitAttribution>,
     pub summary: String,
     pub body: String,

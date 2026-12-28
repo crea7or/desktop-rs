@@ -181,6 +181,12 @@ impl Shell {
                                 .push((watch.clone(), GitHubFailureHistory::default()));
                         }
                         if observer.seen[index].1.observe(tip, &checks)
+                            && shell
+                                .saved_preferences
+                                .as_ref()
+                                .unwrap_or(&shell.settings)
+                                .value(Key::EnableNotifications)
+                                == Value::Toggle(true)
                             && !observer.pending.iter().any(|(_, saved)| saved == &watch)
                         {
                             let epoch = std::time::SystemTime::now()

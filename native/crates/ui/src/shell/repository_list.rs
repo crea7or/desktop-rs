@@ -98,7 +98,10 @@ impl Shell {
         let mut groups: std::collections::BTreeMap<RepositoryGroup, Vec<&Registration>> =
             Default::default();
         for registration in registrations {
-            if total > RECENT_THRESHOLD && self.recent_repositories.contains(&registration.id) {
+            if total > RECENT_THRESHOLD
+                && self.active != Some(registration.id)
+                && self.recent_repositories.contains(&registration.id)
+            {
                 groups
                     .entry(RepositoryGroup::Recent)
                     .or_default()

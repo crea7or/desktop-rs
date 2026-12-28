@@ -347,6 +347,8 @@ fn run() -> Result<()> {
     let settings = store
         .preferences()
         .inspect_err(|_| diagnostics.event("startup_preferences_read_failed"))?;
+    let hook_path = Arc::new(desktop_git::HookPath::default());
+    hook_path.configure(settings.hooks);
     diagnostics.milestone("preferences");
     let mut startup_error = None;
     let registrations = if options.exercise_simulated {
@@ -399,88 +401,89 @@ fn run() -> Result<()> {
     let github_check_poll_interval = None;
     #[cfg(all(windows, feature = "notification-fixture"))]
     let mut settings = settings;
-    let (sessions, repositories): (Arc<dyn SessionService>, RepositoryAccess) = if options
-        .exercise_simulated
-    {
-        // The foundation demo: in-memory repositories behind the real services.
-        let demo = Arc::new(desktop_ui::demo::DemoRepositories::new(true));
-        (
-            demo.clone(),
-            RepositoryAccess {
-                service: demo,
-                registrations: desktop_ui::demo::registrations(),
-                initial: None,
-                tool_label: "Demo repositories".into(),
-            },
-        )
-    } else {
-        let executable = resolve_git(options.git.as_deref(), &paths.resources)?;
-        let git_process: Arc<dyn desktop_core::ProcessExecutor> = Arc::new(NativeProcess);
-        #[cfg(all(windows, feature = "notification-fixture"))]
-        let git_process = fixture
-            .as_ref()
-            .filter(|fixture| fixture.publication_mode())
-            .map_or(git_process, |fixture| fixture.publication_git());
-        let git = Git::new(executable.path, git_process).with_search_path(executable.search_path);
-        #[cfg(windows)]
-        let git = git
-            .with_system_proxy(desktop_platform::system_proxy)
-            .with_credential_broker(desktop_platform::bind_credentials);
-        let tool = git.verify()?;
-        diagnostics.milestone("git_verified");
-        diagnostics.event(&format!(
-            "git_origin={} lfs_available={}",
-            executable.origin, tool.lfs_available
-        ));
-        let service = Arc::new(repositories::GitRepositories {
-            git,
-            store: store.clone(),
-            ownership: Default::default(),
-            graphs: Some(desktop_storage::GraphFiles::new(paths.cache.join("graphs"))),
-        });
-        let mut registrations = registrations;
-        #[cfg(all(windows, feature = "notification-fixture"))]
-        if let Some(fixture) = &fixture {
-            registrations.push(fixture.seed(service.as_ref(), &mut settings)?);
-        }
-        let mut initial = None;
-        if let Some(path) = &options.open {
-            match service.open(path, &CancelToken::default()) {
-                Ok(registration) => {
-                    initial = Some(registration.id);
-                    registrations.retain(|known| known.id != registration.id);
-                    registrations.push(registration);
+    let (sessions, repositories): (Arc<dyn SessionService>, RepositoryAccess) =
+        if options.exercise_simulated {
+            // The foundation demo: in-memory repositories behind the real services.
+            let demo = Arc::new(desktop_ui::demo::DemoRepositories::new(true));
+            (
+                demo.clone(),
+                RepositoryAccess {
+                    service: demo,
+                    registrations: desktop_ui::demo::registrations(),
+                    initial: None,
+                    tool_label: "Demo repositories".into(),
+                },
+            )
+        } else {
+            let executable = resolve_git(options.git.as_deref(), &paths.resources)?;
+            let git_process: Arc<dyn desktop_core::ProcessExecutor> = Arc::new(NativeProcess);
+            #[cfg(all(windows, feature = "notification-fixture"))]
+            let git_process = fixture
+                .as_ref()
+                .filter(|fixture| fixture.publication_mode())
+                .map_or(git_process, |fixture| fixture.publication_git());
+            let git = Git::new(executable.path, git_process)
+                .with_hook_path(hook_path.clone())
+                .with_search_path(executable.search_path);
+            #[cfg(windows)]
+            let git = git
+                .with_system_proxy(desktop_platform::system_proxy)
+                .with_credential_broker(desktop_platform::bind_credentials);
+            let tool = git.verify()?;
+            diagnostics.milestone("git_verified");
+            diagnostics.event(&format!(
+                "git_origin={} lfs_available={}",
+                executable.origin, tool.lfs_available
+            ));
+            let service = Arc::new(repositories::GitRepositories {
+                git,
+                store: store.clone(),
+                ownership: Default::default(),
+                graphs: Some(desktop_storage::GraphFiles::new(paths.cache.join("graphs"))),
+            });
+            let mut registrations = registrations;
+            #[cfg(all(windows, feature = "notification-fixture"))]
+            if let Some(fixture) = &fixture {
+                registrations.push(fixture.seed(service.as_ref(), &mut settings)?);
+            }
+            let mut initial = None;
+            if let Some(path) = &options.open {
+                match service.open(path, &CancelToken::default()) {
+                    Ok(registration) => {
+                        initial = Some(registration.id);
+                        registrations.retain(|known| known.id != registration.id);
+                        registrations.push(registration);
+                    }
+                    Err(error) => startup_error = Some(error),
                 }
-                Err(error) => startup_error = Some(error),
             }
-        }
-        // Without a folder to open, reopen the repository selected last, as Desktop does,
-        // while it is still registered.
-        if options.open.is_none() {
-            initial = settings
-                .last_repository
-                .filter(|id| registrations.iter().any(|known| known.id == *id));
-        }
-        let tool_label = format!(
-            "{} · {} · LFS {}",
-            tool.version,
-            executable.origin,
-            if tool.lfs_available {
-                "available"
-            } else {
-                "unavailable"
+            // Without a folder to open, reopen the repository selected last, as Desktop does,
+            // while it is still registered.
+            if options.open.is_none() {
+                initial = settings
+                    .last_repository
+                    .filter(|id| registrations.iter().any(|known| known.id == *id));
             }
-        );
-        (
-            service.clone(),
-            RepositoryAccess {
-                service,
-                registrations,
-                initial,
-                tool_label,
-            },
-        )
-    };
+            let tool_label = format!(
+                "{} · {} · LFS {}",
+                tool.version,
+                executable.origin,
+                if tool.lfs_available {
+                    "available"
+                } else {
+                    "unavailable"
+                }
+            );
+            (
+                service.clone(),
+                RepositoryAccess {
+                    service,
+                    registrations,
+                    initial,
+                    tool_label,
+                },
+            )
+        };
     let write_diagnostics = diagnostics.clone();
     let github = desktop_platform::system_curl()
         .filter(|_| !options.exercise_simulated)
@@ -490,7 +493,8 @@ fn run() -> Result<()> {
                 return Arc::new(fixture.provider(&paths.profile, executable))
                     as Arc<dyn desktop_core::GitHubService>;
             }
-            let origins = enterprise_origins();
+            let mut origins = enterprise_origins();
+            origins.extend(settings.device_clients.keys().cloned());
             let client_ids = std::env::var("DESKTOP_NATIVE_GITHUB_CLIENT_IDS").unwrap_or_default();
             let client_ids = client_ids
                 .split(',')
@@ -508,7 +512,13 @@ fn run() -> Result<()> {
                 },
                 &origins,
             )
-            .with_client_ids(client_ids);
+            .with_client_ids(
+                settings
+                    .device_clients
+                    .clone()
+                    .into_iter()
+                    .chain(client_ids),
+            );
             #[cfg(windows)]
             let service = {
                 let mut service = service;
@@ -576,6 +586,7 @@ fn run() -> Result<()> {
         managed_copilot
     };
     let services = ShellServices {
+        diagnostics: Some(diagnostics.0.clone()),
         sessions,
         repositories,
         github,
@@ -607,6 +618,9 @@ fn run() -> Result<()> {
                 .lock()
                 .map_err(|_| anyhow::anyhow!("The profile writer is unavailable."))?
                 .save(&preferences);
+            if result.is_ok() {
+                hook_path.configure(preferences.hooks);
+            }
             if result.is_err() {
                 write_diagnostics.event("preferences_write_failed");
             }
@@ -657,7 +671,7 @@ fn run() -> Result<()> {
         let window = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(titlebar), window_min_size: Some(size(px(720.), px(480.))),
+                titlebar: Some(titlebar), window_min_size: Some(size(px(960.), px(660.))),
                 ..Default::default()
             },
             move |window, cx| {
@@ -768,7 +782,10 @@ fn main() {
             std::process::exit(if matches!(result, Some(Ok(()))) { 0 } else { 1 });
         }
     }
-    if let Err(error) = run() {
+    // The UI cannot safely continue once the event loop unwinds. Report a fixed
+    // message without including paths, command arguments or repository content.
+    let result = std::panic::catch_unwind(run).unwrap_or_else(|_| Err(anyhow::anyhow!("Desktop Native stopped unexpectedly. Reopen the application and check the repository status before retrying. No diagnostic data was sent.")));
+    if let Err(error) = result {
         let message = error.to_string();
         eprintln!("{message}");
         if cfg!(all(windows, not(debug_assertions)))

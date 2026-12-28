@@ -576,57 +576,6 @@ pub fn brand_logo(color: Hsla) -> Svg {
 /// A cross in a circle that fills its box.
 const CANCEL_ICON: &str = "icons/cancel.svg";
 
-/// The width of [`toolbar_cancel`]: the icon and its padding.
-pub(crate) const TOOLBAR_CANCEL_WIDTH: f32 = 20. + 2. * 7.;
-
-/// Stops the work a toolbar button shows, over that button's right end. Bare: pointing at it
-/// only brightens the icon.
-pub(crate) fn toolbar_cancel(
-    id: &'static str,
-    label: &'static str,
-    enabled: bool,
-    colors: Palette,
-    click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> Stateful<Div> {
-    div()
-        .id(id)
-        .debug_selector(|| id.to_owned())
-        .group(id)
-        .role(Role::Button)
-        .accessibility_id(id)
-        .aria_label(label)
-        .when(!enabled, |element| {
-            element.a11y_synthetic_children(|tree| tree.parent_node().set_disabled())
-        })
-        .absolute()
-        .top_0()
-        .bottom_0()
-        .right_0()
-        .w(px(TOOLBAR_CANCEL_WIDTH))
-        .flex()
-        .items_center()
-        .justify_center()
-        .when(!enabled, |el| el.opacity(0.5))
-        .when(enabled, |el| {
-            el.focusable()
-                .tab_stop(true)
-                .focus_visible(|s| s.bg(colors.accent.opacity(0.15)))
-                .cursor_pointer()
-                .tooltip(move |window, cx| tooltip(label, window, cx))
-                .on_click(click)
-        })
-        .child(
-            svg()
-                .path(CANCEL_ICON)
-                .size(px(20.))
-                .flex_none()
-                .text_color(colors.toolbar_muted)
-                .when(enabled, |icon| {
-                    icon.group_hover(id, |s| s.text_color(colors.toolbar_text))
-                }),
-        )
-}
-
 /// A decorative Octicon. Accessible names belong to the enclosing control.
 pub fn octicon(symbol: Octicon, color: Hsla) -> Svg {
     svg()
@@ -1301,6 +1250,8 @@ pub(crate) fn select_options(
             .child(
                 div()
                     .id("select-options")
+                    .max_h(px(240.))
+                    .overflow_y_scroll()
                     .role(Role::ListBox)
                     .occlude()
                     .min_w(px(120.))
@@ -1495,7 +1446,7 @@ pub(crate) fn radio(
         .child(gpui::Text::new_inaccessible(label))
 }
 
-fn radio_circle(selected: bool, colors: Palette) -> Div {
+pub(crate) fn radio_circle(selected: bool, colors: Palette) -> Div {
     div()
         .flex_none()
         .size(px(14.))

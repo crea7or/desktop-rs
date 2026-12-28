@@ -2733,6 +2733,19 @@ fn native_merge_reopens_and_preserves_reviewed_resolutions() {
             .iter()
             .find(|reference| reference.name == "refs/heads/topic")
             .unwrap();
+        let range = desktop_core::ComparisonRange {
+            head: state.status.head.clone().unwrap(),
+            branch: topic.name.clone(),
+            base: topic.object.clone(),
+        };
+        for rebase in [false, true] {
+            assert_eq!(
+                git.merge_conflicts(rebase, &worktree, &range, &cancel)
+                    .unwrap(),
+                ["clash.txt"]
+            );
+            assert_eq!(read(git).status, state.status);
+        }
         let review = git
             .review_merge(&worktree, topic, &state.status, &cancel)
             .unwrap();
@@ -4615,6 +4628,7 @@ fn local_commit_preserves_staged_bytes_and_rechecks_partial_content() {
         LocalRequest {
             expected,
             action: LocalAction::Commit(CommitIntent {
+                bypass_hooks: false,
                 attribution: None,
                 summary: "Local work".into(),
                 body: "Description\n\nSecond paragraph".into(),
@@ -4823,6 +4837,7 @@ fn local_commit_preserves_staged_bytes_and_rechecks_partial_content() {
         &LocalRequest {
             expected: after_partial,
             action: LocalAction::Commit(CommitIntent {
+                bypass_hooks: false,
                 attribution: None,
                 summary: "Amended local work".into(),
                 body: String::new(),
@@ -4999,6 +5014,7 @@ fn local_staged_commit_reviews_exact_index_and_preserves_recreated_rename_source
             &LocalRequest {
                 expected: expected.clone(),
                 action: LocalAction::Commit(CommitIntent {
+                    bypass_hooks: false,
                     attribution: None,
                     summary: "Commit reviewed index".into(),
                     body: String::new(),
@@ -5127,6 +5143,7 @@ fn local_staged_commit_reviews_exact_index_and_preserves_recreated_rename_source
             &LocalRequest {
                 expected,
                 action: LocalAction::Commit(CommitIntent {
+                    bypass_hooks: false,
                     attribution: None,
                     summary: "Reviewed index".into(),
                     body: String::new(),
@@ -5258,6 +5275,7 @@ fn local_working_selection_preserves_unrelated_staging() {
             &LocalRequest {
                 expected: expected.clone(),
                 action: LocalAction::Commit(CommitIntent {
+                    bypass_hooks: false,
                     attribution: None,
                     summary: "Commit selected unstaged paths".into(),
                     body: String::new(),
@@ -5427,6 +5445,7 @@ fn local_managed_identity_is_scoped_and_interrupted_commit_can_be_acknowledged()
             LocalRequest {
                 expected,
                 action: LocalAction::Commit(CommitIntent {
+                    bypass_hooks: false,
                     attribution: Some(attribution),
                     summary: if amend {
                         "Amend fixture".into()
@@ -6601,6 +6620,14 @@ fn local_tools_preserve_dirty_files_and_stashes_and_escape_ignore_rules() {
         name: "test-tag".into(),
         commit: head.clone(),
     }));
+    assert_eq!(
+        fixture.run(&root, &["cat-file", "-t", "refs/tags/test-tag"]),
+        b"tag\n"
+    );
+    assert_eq!(
+        fixture.run(&root, &["rev-parse", "refs/tags/test-tag^{}"]),
+        format!("{}\n", head.as_str()).as_bytes()
+    );
     let result = act(LocalAction::CreateTag {
         name: "test-tag".into(),
         commit: head,
@@ -7654,6 +7681,57 @@ fn act(
 }
 
 #[test]
+fn watcher_filters_ignored_output_but_keeps_tracked_files_and_exceptions() {
+    use desktop_core::{RepositoryChange, WorktreeChangePath};
+    let fixture = Fixture::new();
+    let (root, worktree) = local_repository(&fixture, "watch filters", &[("tracked.log", "base")]);
+    fs::write(root.join(".gitignore"), "build/\n*.log\n!keep.log\n").unwrap();
+    fs::create_dir(root.join("build")).unwrap();
+    fs::write(root.join("build/generated file"), "output").unwrap();
+    fs::write(root.join("tracked.log"), "edited").unwrap();
+    fs::write(root.join("keep.log"), "visible").unwrap();
+    fs::write(worktree.git_dir.join("info/exclude"), "scratch/\n").unwrap();
+    let batch = |names: &[&str]| {
+        let paths = names
+            .iter()
+            .map(|name| WorktreeChangePath {
+                path: PathBuf::from(name.replace('/', std::path::MAIN_SEPARATOR_STR)),
+                subtree: true,
+            })
+            .collect();
+        fixture
+            .git
+            .filter_watched_changes(&worktree, RepositoryChange::Paths(paths))
+    };
+    assert!(
+        batch(&[
+            "build",
+            "build/generated file",
+            "scratch/deleted",
+            "output.log"
+        ])
+        .is_none()
+    );
+    let Some(RepositoryChange::Paths(kept)) = batch(&[
+        "tracked.log",
+        "keep.log",
+        "output.log",
+        "build/generated file",
+    ]) else {
+        panic!("expected two visible changes");
+    };
+    assert_eq!(kept.len(), 2);
+    assert!(
+        kept.iter()
+            .all(|p| p.path == Path::new("tracked.log") || p.path == Path::new("keep.log"))
+    );
+    assert!(matches!(
+        batch(&[".gitignore", "output.log"]),
+        Some(RepositoryChange::Unknown)
+    ));
+}
+
+#[test]
 fn checkouts_keep_ignored_files_that_the_target_tracks() {
     use desktop_core::{LocalAction, LocalOutcome};
     let fixture = Fixture::new();
@@ -7859,6 +7937,7 @@ fn commit_changes(
         &LocalRequest {
             expected,
             action: LocalAction::Commit(CommitIntent {
+                bypass_hooks: false,
                 attribution: None,
                 summary: "Commit with hooks".into(),
                 body: String::new(),
@@ -8108,4 +8187,50 @@ fn a_new_repository_starts_with_a_commit() {
     assert!(remaining.is_some_and(|text| text.contains("initial commit failed")));
     assert_eq!(fixture.run(&root, &["ls-files"]), b"");
     assert!(root.join("README.md").exists());
+}
+
+#[test]
+fn new_branch_switches_to_the_reviewed_base_and_rejects_a_moved_ref() {
+    use desktop_core::{LocalAction, LocalOutcome, LocalRequest};
+    let fixture = Fixture::new();
+    let root = fixture.scratch.path();
+    fixture.run(root, &["init", "-b", "main"]);
+    fixture.run(root, &["commit", "--allow-empty", "-m", "initial"]);
+    fixture.run(root, &["switch", "-c", "review"]);
+    fixture.run(root, &["commit", "--allow-empty", "-m", "review"]);
+    fixture.run(root, &["switch", "main"]);
+    let token = CancelToken::default();
+    let git = &fixture.git;
+    let tree = git.discover(root, &token).unwrap();
+    let state = git.inspect(tree.clone(), &token).unwrap();
+    let base = state
+        .refs
+        .iter()
+        .find(|r| r.name == "refs/heads/review")
+        .unwrap()
+        .clone();
+    let create = |name: &str| {
+        git.mutate_local(
+            &tree,
+            &LocalRequest {
+                expected: git.inspect(tree.clone(), &token).unwrap().status,
+                action: LocalAction::CreateAndSwitch {
+                    name: name.into(),
+                    start: base.object.clone(),
+                    base: Some(base.clone()),
+                },
+            },
+            &token,
+        )
+    };
+    assert!(matches!(create("trial"), LocalOutcome::Applied(_)));
+    let switched = git.inspect(tree.clone(), &token).unwrap();
+    assert_eq!(switched.status.branch.as_deref(), Some("trial"));
+    assert_eq!(switched.status.head.as_ref(), Some(&base.object));
+    fixture.run(root, &["branch", "-f", "review", "main"]);
+    assert!(!matches!(create("stale"), LocalOutcome::Applied(_)));
+    assert_eq!(
+        git.inspect(tree, &token).unwrap().status.branch.as_deref(),
+        Some("trial")
+    );
 }

@@ -393,6 +393,7 @@ impl Git {
                         .collect::<std::result::Result<_, _>>()?,
                 );
                 let intent = CommitIntent {
+                    bypass_hooks: false,
                     attribution: None,
                     summary: group.message.title.clone(),
                     body: group.message.description.clone().unwrap_or_default(),

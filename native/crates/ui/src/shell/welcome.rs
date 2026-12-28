@@ -107,7 +107,7 @@ impl Shell {
         .detach();
     }
 
-    fn welcome_sign_in(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn welcome_sign_in(&mut self, origin: String, window: &mut Window, cx: &mut Context<Self>) {
         let Some(service) = self.services.github.clone() else {
             return;
         };
@@ -117,7 +117,7 @@ impl Shell {
         self.welcome.task = Some(cancel.clone());
         let begin = service.clone();
         let read = cancel.clone();
-        let started = cx.background_spawn(async move { begin.begin_sign_in(DOT_COM, &read) });
+        let started = cx.background_spawn(async move { begin.begin_sign_in(&origin, &read) });
         cx.spawn_in(window, async move |shell, cx| {
             let sign_in = match started.await {
                 Ok(sign_in) => sign_in,
@@ -281,7 +281,7 @@ impl Shell {
                                     .id("step-heading")
                                     .role(Role::Heading)
                                     .aria_level(1)
-                                    .type_display()
+                                    .type_heading()
                                     .child(text!(heading)),
                             )
                             .child(content),
@@ -347,9 +347,16 @@ impl Shell {
         let sign_in = crate::controls::primary_button(
             "welcome-sign-in",
             "Sign in to GitHub.com",
-            usable && available && !signing_in,
+            usable && self.services.github.is_some() && !signing_in,
             colors,
-            cx.listener(|this, _, window, cx| this.welcome_sign_in(window, cx)),
+            cx.listener(move |this, _, window, cx| {
+                if available {
+                    this.welcome_sign_in(DOT_COM.to_owned(), window, cx);
+                } else {
+                    this.open(Overlay::Preferences, window, cx);
+                    this.section = Section::Accounts;
+                }
+            }),
         )
         .gap(px(6.))
         .child(
@@ -368,13 +375,40 @@ impl Shell {
                 }),
             )
         } else {
-            // Enterprise sign-in isn't ported yet; Desktop's button is shown, disabled.
             button(
                 "welcome-enterprise",
                 "Sign in to GitHub Enterprise",
-                false,
+                usable,
                 colors,
-                |_, _, _| {},
+                cx.listener(|this, _, window, cx| {
+                    let hosts = this
+                        .services
+                        .github
+                        .as_ref()
+                        .map(|service| service.origins())
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|host| host != DOT_COM)
+                        .collect::<Vec<_>>();
+                    if let [host] = hosts.as_slice()
+                        && this
+                            .services
+                            .github
+                            .as_ref()
+                            .is_some_and(|s| s.sign_in_available(host))
+                    {
+                        this.welcome_sign_in(host.clone(), window, cx);
+                    } else {
+                        this.open(Overlay::Preferences, window, cx);
+                        this.section = Section::Accounts;
+                        if hosts.is_empty() {
+                            this.dialog.enterprise_server =
+                                Some(cx.new(|cx| {
+                                    InputState::new(window, cx).default_value("https://")
+                                }));
+                        }
+                    }
+                }),
             )
         };
         let muted = |id: &'static str, message: &'static str| {
@@ -400,6 +434,7 @@ impl Shell {
                     .child(sign_in)
                     .child(second),
             )
+            .when(!available,|body|body.child(muted("missing-device-client","Sign in opens Accounts to configure a registered device-flow client ID. You can also skip this step and work locally.")))
             .children(self.welcome_error(colors))
             .child(
                 div()

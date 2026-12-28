@@ -208,6 +208,16 @@ impl Shell {
             ] {
                 let path = fields.path.read(cx).value().trim().to_owned();
                 let arguments = fields.arguments.read(cx).value().trim().to_owned();
+                if path.is_empty() {
+                    self.settings.set(choice.custom, Value::Toggle(false));
+                } else if self.uses_custom(&choice)
+                    && (!valid_program(&path) || arguments_error(&choice, &arguments).is_some())
+                {
+                    self.notice = Some(
+                        "Choose a valid executable and check the arguments before saving.".into(),
+                    );
+                    return false;
+                }
                 if path.is_empty() || valid_program(&path) {
                     self.settings.set(choice.path, Value::Text(path));
                 }
@@ -393,7 +403,12 @@ impl Shell {
                             "Choose a shell"
                         },
                         &fields.path,
-                        |shell, _| shell.overlay == Some(Overlay::Preferences),
+                        |shell, _| {
+                            matches!(
+                                shell.overlay,
+                                Some(Overlay::Preferences | Overlay::OpenWith)
+                            )
+                        },
                         colors,
                         cx,
                     ))
@@ -431,6 +446,52 @@ impl Shell {
                     )
                 },
             )
+    }
+
+    pub(super) fn open_with(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.inspection().is_none()
+            || !self.services.capabilities.external_tools
+            || !matches!(self.overlay, None | Some(Overlay::Menu))
+        {
+            return;
+        }
+        self.open(Overlay::OpenWith, window, cx);
+        self.saved_preferences = Some(self.settings.clone());
+        self.dialog.repository_target = self.active.and_then(|id| self.registration(id)).cloned();
+        self.load_integrations(window, cx);
+        self.find_tools(cx);
+    }
+
+    pub(super) fn open_with_view(&self, colors: Palette, cx: &Context<Self>) -> gpui::AnyElement {
+        self.tool_choice(&EDITOR, &self.integrations.editor, colors, cx)
+            .into_any_element()
+    }
+
+    pub(super) fn launch_once(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let tool = if self.uses_custom(&EDITOR) {
+            let fields = &self.integrations.editor;
+            let path = fields.path.read(cx).value();
+            let arguments = fields.arguments.read(cx).value();
+            if !valid_program(path.trim()) || arguments_error(&EDITOR, arguments.trim()).is_some() {
+                self.notice = Some("Choose a valid editor and check its arguments.".into());
+                cx.notify();
+                return;
+            }
+            Some(ExternalTool {
+                name: String::new(),
+                program: path.trim().into(),
+                arguments: split_arguments(arguments.trim()).unwrap_or_default(),
+            })
+        } else {
+            self.editor()
+        };
+        if let Some(tool) = tool {
+            self.launch_external_tool(
+                desktop_core::ToolLaunch::Editor { tool, file: None },
+                window,
+                cx,
+            );
+        }
     }
 
     pub(super) fn integrations_view(
@@ -541,9 +602,9 @@ mod tests {
             let text = program.to_string_lossy().into_owned();
             path.update(cx, |field, cx| field.set_value(text, window, cx));
             arguments.update(cx, |field, cx| field.set_value("--wait", window, cx));
-            // Arguments that leave out the file are not taken over.
-            assert!(shell.keep_integrations(cx));
-            assert_eq!(shell.editor().unwrap().arguments, [TARGET_PATH]);
+            // Invalid custom arguments keep the dialog open and leave the editor unchanged.
+            assert!(!shell.keep_integrations(cx));
+            assert_eq!(shell.editor(), None);
             arguments.update(cx, |field, cx| {
                 field.set_value("--wait \"%TARGET_PATH%\"", window, cx)
             });

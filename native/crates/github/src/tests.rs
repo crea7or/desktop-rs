@@ -1363,3 +1363,30 @@ fn logout_cancels_renewal_and_drops_even_a_late_success_response() {
     });
     assert!(client.accounts(&account.origin).is_empty());
 }
+
+#[test]
+fn device_registration_is_explicit_and_host_scoped() {
+    let client = github(Arc::new(Script::default()));
+    let host = "https://git.example.com";
+    assert!(!client.sign_in_available(host));
+    assert!(
+        client
+            .configure_device_client(host, "01234567890123456789")
+            .is_err()
+    );
+    for invalid in [
+        "http://git.example.com",
+        "https://git.example.com/path",
+        "https://name@git.example.com",
+        "https://git.example.com?query",
+    ] {
+        assert!(client.add_enterprise_server(invalid).is_err());
+    }
+    assert_eq!(client.add_enterprise_server(host).unwrap(), host);
+    assert!(client.configure_device_client(host, "invalid").is_err());
+    client
+        .configure_device_client(host, "01234567890123456789")
+        .unwrap();
+    assert!(client.sign_in_available(host));
+    assert!(!client.sign_in_available("https://github.com"));
+}

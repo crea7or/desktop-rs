@@ -58,10 +58,63 @@ impl Git {
         text: &str,
         cancel: &CancelToken,
     ) -> Result<()> {
+        let ignore = worktree.root.join(".gitignore");
+        if text.is_empty() {
+            if self.ignore_file(worktree)?.as_deref() != original
+                || operation(worktree).is_some()
+                || cancel.is_cancelled()
+            {
+                return Err(
+                    "The ignore file or operation changed. Reopen Repository settings.".into(),
+                );
+            }
+            let Some(previous) = original else {
+                return Ok(());
+            };
+            // Keep a recovery copy in this worktree's Git directory, outside the working files.
+            let mut copy = tempfile::Builder::new()
+                .prefix("desktop-native-ignore-")
+                .tempfile_in(&worktree.git_dir)
+                .map_err(|_| "Could not prepare a recovery copy.")?;
+            copy.write_all(previous.as_bytes())
+                .and_then(|_| copy.as_file().sync_all())
+                .map_err(|_| "Could not save the .gitignore recovery copy.")?;
+            if self.ignore_file(worktree)?.as_deref() != original
+                || operation(worktree).is_some()
+                || cancel.is_cancelled()
+            {
+                return Err(
+                    "The ignore file or operation changed. Reopen Repository settings.".into(),
+                );
+            }
+            copy.keep()
+                .map_err(|_| "Could not retain the recovery copy.")?;
+            return fs::remove_file(ignore).map_err(|_| {
+                "Could not remove .gitignore. The recovery copy is in the Git directory.".into()
+            });
+        }
+        let config = |key: &str| -> Result<Option<bool>> {
+            let result = self
+                .output(
+                    &worktree.root,
+                    "line ending configuration",
+                    &["config", "--get", key],
+                    cancel,
+                )
+                .map_err(|e| e.to_string())?;
+            match result.status.code() {
+                Some(0) => Ok(Some(result.stdout.trim_ascii() == b"true")),
+                Some(1) => Ok(None),
+                _ => Err("Could not read Git line ending settings.".into()),
+            }
+        };
+        let auto = config("core.autocrlf")?;
+        let safe = config("core.safecrlf")?;
+        let contents = ignore_contents(text, auto, safe);
+        let text = contents.as_str();
         if text.len() > 1024 * 1024 || text.contains('\0') {
             return Err("The ignore rules must be text under 1 MiB.".into());
         }
-        let ignore = worktree.root.join(".gitignore");
         let mut prepared = tempfile::NamedTempFile::new_in(&worktree.root)
             .map_err(|_| "Could not prepare .gitignore.")?;
         prepared
@@ -227,6 +280,32 @@ impl Git {
             Err(error) => return Err(error.to_string()),
         }
         let license = match request.license.as_ref() {
+            Some(desktop_core::LicenseTemplate::Catalog {
+                body,
+                year,
+                holder,
+                email,
+            }) => {
+                if !(1000..=9999).contains(year)
+                    || holder.chars().chain(email.chars()).any(char::is_control)
+                {
+                    return Err("Check the license author and copyright year.".into());
+                }
+                let mut text = body.to_string();
+                let year = year.to_string();
+                for (token, value) in [
+                    ("fullname", holder.as_str()),
+                    ("email", email.as_str()),
+                    ("project", request.title.as_str()),
+                    ("description", ""),
+                    ("year", year.as_str()),
+                ] {
+                    text = text
+                        .replace(&format!("[{token}]"), value)
+                        .replace(&format!("{{{token}}}"), value);
+                }
+                Some(text)
+            }
             Some(desktop_core::LicenseTemplate::Mit { year, holder }) => {
                 if !(1000..=9999).contains(year)
                     || holder.trim().is_empty()
@@ -326,7 +405,7 @@ impl Git {
             // Desktop's defaultReadmeContents: the name, then the description when there is one.
             let description = request.description.trim();
             let contents = if description.is_empty() {
-                format!("# {name}\n")
+                format!("# {name}\n\n")
             } else {
                 format!("# {name}\n{description}\n")
             };
@@ -626,9 +705,24 @@ impl Git {
         identity: &[(&str, &str)],
         cancel: &CancelToken,
     ) -> Result<CommandOutput> {
-        self.process
-            .run(&self.local_spec(root, args, index, stdin, identity), cancel)
-            .map_err(local_process_error)
+        let mut spec = self.local_spec(root, args, index, stdin, identity);
+        if args.first().is_some_and(|arg| {
+            matches!(
+                arg.to_str(),
+                Some(
+                    "commit"
+                        | "merge"
+                        | "rebase"
+                        | "cherry-pick"
+                        | "switch"
+                        | "checkout"
+                        | "revert"
+                )
+            )
+        }) {
+            self.apply_hook_path(&mut spec, cancel)?;
+        }
+        self.process.run(&spec, cancel).map_err(local_process_error)
     }
 
     fn local_spec(
@@ -770,6 +864,64 @@ impl Git {
             LocalAction::CheckoutPullRequest(review) => {
                 return self.checkout_pull_request(worktree, &request.expected, review, cancel);
             }
+            LocalAction::CreateAndSwitch {
+                name: value,
+                start,
+                base,
+            } => {
+                name(value, "refs/heads/")?;
+                let refs = self
+                    .refs(worktree, cancel)
+                    .map_err(|error| error.to_string())?;
+                if let Some(base) = base
+                    && (!refs.contains(base) || base.object != *start)
+                {
+                    return Err("The starting branch moved. Review it again.".into());
+                }
+                if refs.iter().any(|r| {
+                    r.name
+                        .strip_prefix("refs/heads/")
+                        .is_some_and(|local| local.eq_ignore_ascii_case(value))
+                }) {
+                    return Err("This branch already exists.".into());
+                }
+                // Git creates the ref only if switching succeeds. Never force a checkout.
+                let result = call(&[
+                    "switch",
+                    "--no-overwrite-ignore",
+                    "--no-recurse-submodules",
+                    "--no-track",
+                    "-c",
+                    value,
+                    "--",
+                    start.as_str(),
+                ]);
+                let status = self
+                    .status(worktree, &CancelToken::default())
+                    .map_err(|_| "Check the current branch and working tree before continuing.")?;
+                if status.branch.as_deref() != Some(value.as_str())
+                    || status.head.as_ref() != Some(start)
+                    || result.is_err()
+                {
+                    let created = self
+                        .refs(worktree, &CancelToken::default())
+                        .ok()
+                        .map(|refs| {
+                            refs.iter()
+                                .any(|r| r.name.strip_prefix("refs/heads/") == Some(value.as_str()))
+                        });
+                    let outcome = match created {
+                        Some(true) => "exists",
+                        Some(false) => "does not exist",
+                        None => "could not be verified",
+                    };
+                    return Err(format!(
+                        "Branch {value} {outcome}. Current branch is {}. Check local changes before retrying.",
+                        status.branch.as_deref().unwrap_or("detached HEAD")
+                    ));
+                }
+                "Created and switched to the new branch."
+            }
             LocalAction::CreateBranch { name: value, start } => {
                 name(value, "refs/heads/")?;
                 call(&["branch", "--no-track", "--", value, start.as_str()])?;
@@ -855,6 +1007,66 @@ impl Git {
                 }
                 "Branch renamed."
             }
+            LocalAction::DeleteCurrentBranch {
+                branch: current,
+                target,
+            } => {
+                clean()?;
+                let previous = branch(current)?;
+                let next = branch(target)?;
+                if request.expected.branch.as_ref() != Some(&previous)
+                    || request.expected.head.as_ref() != Some(&current.object)
+                    || previous == next
+                    || target.worktree.is_some()
+                    || current.symbolic_target.is_some()
+                    || target.symbolic_target.is_some()
+                {
+                    return Err("The selected branches changed or are in use.".into());
+                }
+                self.read(
+                    root,
+                    "branch ancestry",
+                    &[
+                        "merge-base",
+                        "--is-ancestor",
+                        current.object.as_str(),
+                        target.object.as_str(),
+                    ],
+                    cancel,
+                )
+                .map_err(
+                    |_| "Merge the current branch into the default branch before deleting it.",
+                )?;
+                call(&[
+                    "switch",
+                    "--no-overwrite-ignore",
+                    "--no-guess",
+                    "--no-recurse-submodules",
+                    "--",
+                    &next,
+                ])?;
+                let observed = self.status(worktree, cancel).map_err(|e| e.to_string())?;
+                if observed.branch.as_ref() != Some(&next)
+                    || observed.head.as_ref() != Some(&target.object)
+                    || !self
+                        .refs(worktree, cancel)
+                        .map_err(|e| e.to_string())?
+                        .iter()
+                        .any(|r| {
+                            r.name == current.name
+                                && r.object == current.object
+                                && r.worktree.is_none()
+                        })
+                {
+                    return Err(
+                        "Checkout changed during review. The previous branch was kept.".into(),
+                    );
+                }
+                call(&["branch", "--delete", "--", &previous]).map_err(|message| {
+                    format!("Switched to {next}. Could not delete {previous}. {message}")
+                })?;
+                "Switched to the default branch and deleted the merged local branch."
+            }
             LocalAction::DeleteBranch(reference) => {
                 let value = branch(reference)?;
                 let head = request
@@ -899,12 +1111,84 @@ impl Git {
                 ])?;
                 "Detached HEAD. Create a branch to keep new commits reachable."
             }
+            LocalAction::SetLocalAuthor { previous, author } => {
+                if let Some(person) = author {
+                    validate_identity(&person.name, &person.email)?;
+                }
+                let mut expected = previous.clone();
+                for (index, key) in ["user.name", "user.email"].into_iter().enumerate() {
+                    if self
+                        .local_author(worktree, cancel)
+                        .map_err(|error| error.to_string())?
+                        != expected
+                    {
+                        return Err("Local identity changed during review. Reopen Repository settings to check both values.".into());
+                    }
+                    let value = author.as_ref().map(|person| {
+                        if index == 0 {
+                            person.name.clone()
+                        } else {
+                            person.email.clone()
+                        }
+                    });
+                    if expected[index] == value {
+                        continue;
+                    }
+                    let result = match &value {
+                        Some(value) => call(&["config", "--local", "--", key, value]),
+                        None => call(&["config", "--local", "--unset", key]),
+                    };
+                    result.map_err(|e|format!("Could not update {key}. Check both values in Repository settings before committing. {e}"))?;
+                    expected[index] = value;
+                }
+                if self
+                    .local_author(worktree, cancel)
+                    .map_err(|error| error.to_string())?
+                    != expected
+                {
+                    return Err("Check the changed local identity before committing.".into());
+                }
+                "Repository Git identity updated."
+            }
+            LocalAction::DeleteTag(tag) => {
+                let short = tag
+                    .name
+                    .strip_prefix("refs/tags/")
+                    .ok_or("Choose a local tag.")?;
+                name(short, "refs/tags/")?;
+                if tag.symbolic_target.is_some()
+                    || !self
+                        .refs(worktree, cancel)
+                        .map_err(|error| error.to_string())?
+                        .contains(tag)
+                {
+                    return Err("The tag changed. Refresh and review it again.".into());
+                }
+                // Compare the tag object itself, never the commit it peels to.
+                call(&[
+                    "update-ref",
+                    "--no-deref",
+                    "-d",
+                    &tag.name,
+                    tag.object.as_str(),
+                ])?;
+                "Local tag deleted. Published tags were left unchanged."
+            }
             LocalAction::CreateTag {
                 name: value,
                 commit,
             } => {
                 name(value, "refs/tags/")?;
-                call(&["tag", "--no-sign", "--", value, commit.as_str()])?;
+                call(&[
+                    "tag",
+                    "--no-sign",
+                    "-a",
+                    "-m",
+                    "",
+                    "--",
+                    value,
+                    commit.as_str(),
+                ])?;
                 "Local tag created."
             }
             LocalAction::Stash { include_untracked } => {
@@ -1408,6 +1692,36 @@ fn read_limited(path: &Path, limit: u64) -> Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
+// Follow formatGitIgnoreContents, including its different explicit-false and unset defaults.
+fn ignore_contents(text: &str, auto: Option<bool>, safe: Option<bool>) -> String {
+    if auto == Some(true) && safe == Some(true) {
+        let mut result = String::new();
+        let mut chars = text.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if matches!(ch, '\r' | '\n') {
+                if chars
+                    .peek()
+                    .is_some_and(|next| matches!(next, '\r' | '\n') && *next != ch)
+                {
+                    chars.next();
+                }
+                result.push_str("\r\n");
+            } else {
+                result.push(ch);
+            }
+        }
+        result.push_str("\r\n");
+        return result;
+    }
+    if text.ends_with('\n') {
+        text.to_owned()
+    } else if auto == Some(false) {
+        format!("{text}\r\n")
+    } else {
+        format!("{text}\n")
+    }
+}
+
 fn escape_ignore(path: &str) -> String {
     let mut escaped = String::new();
     for character in path.chars() {
@@ -1417,4 +1731,15 @@ fn escape_ignore(path: &str) -> String {
         escaped.push(character);
     }
     escaped
+}
+
+#[test]
+fn ignore_formats_follow_repository_configuration() {
+    assert_eq!(ignore_contents("a", None, None), "a\n");
+    assert_eq!(ignore_contents("a", Some(false), None), "a\r\n");
+    assert_eq!(
+        ignore_contents("a\nb", Some(true), Some(true)),
+        "a\r\nb\r\n"
+    );
+    assert_eq!(ignore_contents("a\n", Some(true), Some(false)), "a\n");
 }

@@ -4,6 +4,7 @@ pub use local::NestedIdentity;
 mod parse;
 mod remotes;
 mod review;
+mod watch;
 
 use desktop_core::{
     BranchComparison, CancelToken, Change, CommandOutput, CommandSpec, Commit, ComparisonRange,
@@ -126,7 +127,11 @@ impl From<Error> for desktop_core::ServiceError {
 
 type SystemProxy = fn(&str) -> Result<Option<String>, String>;
 
+mod hook_path;
+pub use hook_path::HookPath;
+
 pub struct Git {
+    hook_path: Arc<HookPath>,
     executable: PathBuf,
     /// Directories put first on the child's `PATH`, as Git's launcher would.
     search_path: Vec<PathBuf>,
@@ -192,6 +197,7 @@ impl Git {
             process,
             proxy: None,
             credentials: None,
+            hook_path: Arc::default(),
         }
     }
 
@@ -282,6 +288,77 @@ impl Git {
             }
         };
         Ok((read("user.name")?, read("user.email")?))
+    }
+
+    pub fn local_author(
+        &self,
+        worktree: &Worktree,
+        cancel: &CancelToken,
+    ) -> Result<[Option<String>; 2], Error> {
+        let read = |key: &str| {
+            let output = self.output(
+                &worktree.root,
+                "repository identity",
+                &["config", "--local", "--null", "--get-all", key],
+                cancel,
+            )?;
+            match output.status.code() {
+                Some(0) => {
+                    let bytes = output
+                        .stdout
+                        .strip_suffix(&[0])
+                        .ok_or(Error::Malformed("repository identity"))?;
+                    if bytes.contains(&0) {
+                        return Err(Error::Malformed("multiple repository identity values"));
+                    }
+                    Ok(Some(
+                        std::str::from_utf8(bytes)
+                            .map_err(|_| Error::Malformed("repository identity"))?
+                            .to_owned(),
+                    ))
+                }
+                Some(1) => Ok(None),
+                code => Err(Error::Git("repository identity", code)),
+            }
+        };
+        Ok([read("user.name")?, read("user.email")?])
+    }
+
+    pub fn initial_branch(&self, cancel: &CancelToken) -> Result<String, Error> {
+        let directory = self.executable.parent().ok_or(Error::Unavailable)?;
+        let output = self.output(
+            directory,
+            "default branch",
+            &["config", "--global", "--get", "init.defaultBranch"],
+            cancel,
+        )?;
+        match output.status.code() {
+            Some(0) => Ok(parse::text(output.stdout.trim_ascii())),
+            Some(1) => Ok("main".into()),
+            code => Err(Error::Git("default branch", code)),
+        }
+    }
+
+    pub fn set_initial_branch(&self, name: &str, cancel: &CancelToken) -> Result<(), String> {
+        let directory = self.executable.parent().ok_or("Git is unavailable.")?;
+        if name.is_empty() || name.starts_with('-') || name == "HEAD" || name.starts_with("refs/") {
+            return Err("Enter a valid initial branch name.".into());
+        }
+        self.read(
+            directory,
+            "default branch",
+            &["check-ref-format", &format!("refs/heads/{name}")],
+            cancel,
+        )
+        .map_err(|_| "Enter a valid initial branch name.")?;
+        self.read(
+            directory,
+            "default branch",
+            &["config", "--global", "--", "init.defaultBranch", name],
+            cancel,
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     /// Saves the global author identity, as Desktop's Configure Git step does.
@@ -699,6 +776,133 @@ impl Git {
         self.mark_current_branch_local(worktree, &mut page, cancel);
         self.expect_head(&worktree.root, Some(&cursor.tip), cancel)?;
         Ok(page)
+    }
+
+    pub fn merge_conflicts(
+        &self,
+        rebase: bool,
+        worktree: &Worktree,
+        range: &ComparisonRange,
+        cancel: &CancelToken,
+    ) -> Result<Vec<String>, Error> {
+        self.expect_comparison(worktree, range, cancel)?;
+        // merge-tree writes objects. Keep all preview trees and temporary commits
+        // outside the repository and read real objects through a single alternate.
+        let scratch = tempfile::tempdir().map_err(|_| Error::Unavailable)?;
+        let alternate = std::env::join_paths([worktree.common_dir.join("objects")])
+            .map_err(|_| Error::Unavailable)?;
+        let run = |args: &[&str]| {
+            self.execute(
+                &worktree.root,
+                "merge preview",
+                args.iter().map(OsString::from),
+                None,
+                |spec| {
+                    spec.environment.push((
+                        "GIT_OBJECT_DIRECTORY".into(),
+                        scratch.path().as_os_str().into(),
+                    ));
+                    spec.environment
+                        .push(("GIT_ALTERNATE_OBJECT_DIRECTORIES".into(), alternate.clone()));
+                    for key in ["GIT_AUTHOR_NAME", "GIT_COMMITTER_NAME"] {
+                        spec.environment.push((key.into(), "Preview".into()));
+                    }
+                    for key in ["GIT_AUTHOR_EMAIL", "GIT_COMMITTER_EMAIL"] {
+                        spec.environment
+                            .push((key.into(), "preview@example.com".into()));
+                    }
+                    self.process.run(spec, cancel)
+                },
+            )
+        };
+        let malformed = Error::Malformed("merge preview");
+        let parse = |bytes: &[u8]| {
+            ObjectId::parse(bytes.trim_ascii(), worktree.object_format)
+                .ok_or(Error::Malformed("merge preview"))
+        };
+        let mut steps = Vec::new();
+        if rebase {
+            let range_arg = format!("{}..{}", range.base.as_str(), range.head.as_str());
+            let list = self.read(
+                &worktree.root,
+                "rebase preview",
+                &[
+                    "rev-list",
+                    "--parents",
+                    "--reverse",
+                    "--max-count=129",
+                    &range_arg,
+                    "--",
+                ],
+                cancel,
+            )?;
+            for line in list.split(|b| *b == b'\n').filter(|line| !line.is_empty()) {
+                let mut fields = line.splitn(2, |b| *b == b' ');
+                let (Some(commit), Some(parent)) = (fields.next(), fields.next()) else {
+                    return Err(malformed);
+                };
+                steps.push((parse(commit)?, Some(parse(parent)?)));
+            }
+            if steps.is_empty() || steps.len() > 128 {
+                return Err(malformed);
+            }
+        } else {
+            steps.push((range.base.clone(), None));
+        }
+        let mut onto = if rebase {
+            range.base.clone()
+        } else {
+            range.head.clone()
+        };
+        let count = steps.len();
+        let mut conflicts = Vec::new();
+        for (index, (commit, parent)) in steps.into_iter().enumerate() {
+            let base = parent.map(|id| format!("--merge-base={}", id.as_str()));
+            let mut args = vec![
+                "merge-tree",
+                "--write-tree",
+                "--name-only",
+                "--no-messages",
+                "-z",
+            ];
+            args.extend(base.as_deref());
+            args.extend([onto.as_str(), commit.as_str()]);
+            let output = run(&args)?;
+            let mut records = output.stdout.split(|b| *b == 0);
+            let tree = parse(records.next().ok_or(Error::Malformed("merge preview"))?)?;
+            match output.status.code() {
+                Some(0) => {}
+                Some(1) => {
+                    conflicts.extend(
+                        records
+                            .filter(|path| !path.is_empty())
+                            .map(|path| String::from_utf8_lossy(path).into_owned()),
+                    );
+                    if conflicts.is_empty() {
+                        return Err(malformed);
+                    }
+                    // Later patches depend on how the user resolves this step.
+                    break;
+                }
+                code => return Err(Error::Git("merge preview", code)),
+            }
+            if index + 1 < count {
+                let snapshot = run(&[
+                    "commit-tree",
+                    tree.as_str(),
+                    "-p",
+                    onto.as_str(),
+                    "-m",
+                    "Rebase preview",
+                ])?;
+                if !snapshot.status.success() {
+                    return Err(malformed);
+                }
+                onto = parse(&snapshot.stdout)?;
+            }
+        }
+        self.expect_comparison(worktree, range, cancel)?;
+        Ok(conflicts)
     }
 
     pub fn compare(
@@ -1156,7 +1360,7 @@ impl Git {
         operation: &'static str,
         args: impl IntoIterator<Item = OsString>,
         stdin: Option<Vec<u8>>,
-        run: impl FnOnce(&CommandSpec) -> Result<CommandOutput, ProcessError>,
+        run: impl FnOnce(&mut CommandSpec) -> Result<CommandOutput, ProcessError>,
     ) -> Result<CommandOutput, Error> {
         let arguments = [
             "--no-pager",
@@ -1181,7 +1385,7 @@ impl Git {
         .map(|(key, value)| (key.into(), value.into()))
         .chain(self.child_path())
         .collect();
-        let spec = CommandSpec {
+        let mut spec = CommandSpec {
             program: self.executable.clone(),
             directory: directory.into(),
             arguments,
@@ -1201,11 +1405,15 @@ impl Git {
             diagnostic_limit: 32 * 1024,
             nul_output: matches!(
                 operation,
-                "status" | "history" | "commit paths" | "remote configuration"
+                "status"
+                    | "history"
+                    | "commit paths"
+                    | "remote configuration"
+                    | "check watched paths"
             ),
         };
         let started = std::time::Instant::now();
-        let result = run(&spec);
+        let result = run(&mut spec);
         let bytes = result.as_ref().map_or(0, |output| output.stdout.len());
         if std::env::var_os("DESKTOP_NATIVE_GIT_TIMINGS").is_some() {
             eprintln!(

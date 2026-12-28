@@ -190,6 +190,7 @@ impl Shell {
         if !self.menu_sections().contains(&section) || !self.command_enabled(Command::OpenMenu) {
             return;
         }
+        self.menu_focus.alt_pending = false;
         self.menu_section = section;
         if self.overlay == Some(Overlay::Menu) {
             cx.notify();

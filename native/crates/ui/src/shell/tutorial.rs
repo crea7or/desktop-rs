@@ -195,6 +195,8 @@ impl Shell {
         let active = self.active;
         let overlay = if tutorial {
             Overlay::GitHubTutorial
+        } else if self.overlay == Some(Overlay::Preferences) {
+            Overlay::Preferences
         } else {
             Overlay::PullRequests
         };

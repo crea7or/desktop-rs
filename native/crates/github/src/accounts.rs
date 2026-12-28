@@ -174,10 +174,12 @@ impl GitHub {
         Ok(())
     }
 
-    fn client_id(&self, origin: &Url) -> Option<&str> {
+    fn client_id(&self, origin: &Url) -> Option<String> {
+        let key = origin.origin().ascii_serialization();
         self.client_ids
-            .get(&origin.origin().ascii_serialization())
-            .map(String::as_str)
+            .get(&key)
+            .cloned()
+            .or_else(|| self.configured_clients.lock().ok()?.get(&key)?.clone())
     }
 
     pub(crate) fn account_rows(&self, origin: &str) -> Vec<GitHubAccount> {
@@ -269,7 +271,7 @@ impl GitHub {
             let expiry = state.expires.unwrap_or(u64::MAX);
             let refresh = state.refresh.as_ref().filter(|refresh| {
                 refresh.expires.is_none_or(|deadline| deadline > now)
-                    && self.client_id(&web) == Some(refresh.client_id.as_str())
+                    && self.client_id(&web).as_deref() == Some(refresh.client_id.as_str())
             });
             if expiry > now && (refresh.is_none() || expiry > now.saturating_add(30)) {
                 return Ok(state.credential());
@@ -462,7 +464,7 @@ impl GitHub {
             .join("login/device/code")
             .expect("HTTPS device endpoint");
         let form = form(&[
-            ("client_id", client_id),
+            ("client_id", &client_id),
             ("scope", "repo read:org user:email"),
         ]);
         let response = self.curl.send(
@@ -555,7 +557,7 @@ impl GitHub {
             .ok_or("The GitHub application registration changed.")?;
         let form = Secret::new(
             form(&[
-                ("client_id", client_id),
+                ("client_id", &client_id),
                 (
                     "device_code",
                     std::str::from_utf8(pending.secret.bytes()).expect("ASCII code"),
@@ -658,7 +660,7 @@ impl GitHub {
                 account: account.clone(),
                 token,
                 expires: reply.expires_in.map(token_deadline),
-                refresh: reply.refresh(client_id),
+                refresh: reply.refresh(&client_id),
                 generation: Arc::new(()),
                 renewing: None,
                 retry: None,

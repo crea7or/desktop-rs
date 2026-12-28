@@ -12,8 +12,8 @@ impl Rect {
     pub const DEFAULT: Self = Self {
         x: 0,
         y: 0,
-        width: 1100,
-        height: 720,
+        width: 960,
+        height: 660,
     };
 
     fn overlap(self, other: Self) -> i64 {
@@ -36,8 +36,8 @@ impl Rect {
             .max_by_key(|display| self.overlap(*display))
             .filter(|display| self.overlap(*display) > 0)
             .unwrap_or(primary);
-        let width = self.width.clamp(720.min(display.width), display.width);
-        let height = self.height.clamp(480.min(display.height), display.height);
+        let width = self.width.clamp(960.min(display.width), display.width);
+        let height = self.height.clamp(660.min(display.height), display.height);
         let (x, y) = if self.overlap(display) == 0 {
             (
                 display.x + (display.width - width) / 2,

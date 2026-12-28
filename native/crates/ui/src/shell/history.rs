@@ -134,6 +134,19 @@ impl LoadedHistory {
     pub(super) fn is_local(&self, id: &ObjectId) -> bool {
         self.pages().any(|page| page.local_only.contains(id))
     }
+
+    // Desktop includes the first published commit after the local ones. The
+    // operation reviews the actual Git range only when Reset is invoked.
+    fn resettable_row(&self, row: usize) -> bool {
+        self.offset() == 0
+            && row > 0
+            && row < self.len()
+            && row
+                <= self
+                    .pages()
+                    .map(|page| page.local_only.len())
+                    .sum::<usize>()
+    }
 }
 
 /// How many rows have had their authors' avatars asked for, and what that depended on.
@@ -256,9 +269,12 @@ pub(super) enum HistoryEvent {
     CherryPick {
         commits: Vec<ObjectId>,
         base: Option<ObjectId>,
+        branch: Option<desktop_core::Reference>,
+        create: bool,
     },
     Edit(desktop_core::HistoryEdit),
     ToolsAtCommit(ObjectId),
+    TagAtCommit(ObjectId),
     Detach(ObjectId),
     /// Open the branch picker for a comparison.
     ChooseBranch,
@@ -421,6 +437,15 @@ impl HistoryView {
             .collect()
     }
 
+    pub(super) fn can_reset_selection(&self) -> bool {
+        let rows = &self.history.selection.rows;
+        self.comparison.is_none()
+            && rows.len() == 1
+            && self
+                .current_history()
+                .is_some_and(|page| rows.first().is_some_and(|row| page.resettable_row(*row)))
+    }
+
     fn review_query(&self, cx: &App) -> Option<DiffQuery> {
         self.diff.read(cx).state.query.clone()
     }
@@ -453,6 +478,20 @@ impl HistoryView {
             diff.open(query, registration, service, window, cx)
         });
         cx.notify();
+    }
+
+    pub(super) fn resize_focused_files(
+        &self,
+        target: Option<&FocusHandle>,
+        delta: i32,
+        window: &Window,
+    ) -> Option<i32> {
+        if !self.lists.files.is_focused(window) && target != Some(&self.lists.files) {
+            return None;
+        }
+        let room = self.details_room(window);
+        let width = desktop_core::commit_files_width(self.context.commit_files, room)?;
+        desktop_core::commit_files_width(width + delta, room)
     }
 
     /// The width a drag of the file-list splitter gives the list.
@@ -584,7 +623,7 @@ impl HistoryView {
 
     pub(super) fn restore_history_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.context.tab == Tab::History
-            && self.history.selection.rows.len() == 1
+            && !self.history.selection.rows.is_empty()
             && self.review_query(cx).is_none()
             && let Some(path) = self
                 .commit_paths
@@ -1288,6 +1327,7 @@ impl HistoryView {
                         && status.branch.is_some())
                     .then_some((repository, status.head.clone()?))
                 });
+        let show_targets = drag_context.is_some() && dragging;
         let can_edit_drop = drag_context.is_some() && self.comparison.is_none();
         let selected_commits: Vec<_> = selected
             .iter()
@@ -1308,21 +1348,6 @@ impl HistoryView {
             .flex_1()
             .min_h_0()
             .min_w_0()
-            // Desktop has no drop row; it appears only while commits are dragged.
-            .when(drag_context.is_some() && dragging, |list| list.child(
-                div().id("history-cherry-pick-drop").flex_none().px_2().py_1()
-                    .type_small().text_color(colors.muted)
-                    .role(Role::Group).aria_label("Cherry-pick drop target")
-                    .drag_over::<DraggedCommits>(move |style, _, _, _| style.bg(colors.accent.opacity(0.18)))
-                    .on_drop(cx.listener(|this, dragged: &DraggedCommits, _, cx| {
-                        if this.valid_history_drop(dragged, false) {
-                            cx.emit(HistoryEvent::CherryPick {
-                                commits: dragged.commits.clone(), base: dragged.parent.clone(),
-                            });
-                        }
-                    }))
-                    .child("Drop commits here to cherry-pick"),
-            ))
             .child(
                 uniform_list((list_id, page.offset()), count, {
                     let load_more = weak.clone();
@@ -1587,6 +1612,37 @@ impl HistoryView {
                 .w_full()
                 .min_h_0(),
             )
+            // Keep the source rows in place when the branch targets appear during a drag.
+            .when(show_targets, |list| list.child(
+                div().id("history-cherry-pick-drop").flex_none().px_2().py_1()
+                    .type_small().text_color(colors.muted)
+                    .role(Role::Group).aria_label("Cherry-pick drop target")
+                    .drag_over::<DraggedCommits>(move |style, _, _, _| style.bg(colors.accent.opacity(0.18)))
+                    .on_drop(cx.listener(|this, dragged: &DraggedCommits, _, cx| {
+                        if this.valid_history_drop(dragged, false) {
+                            cx.emit(HistoryEvent::CherryPick {
+                                commits: dragged.commits.clone(), base: dragged.parent.clone(),branch:None,create:false,
+                            });
+                        }
+                    }))
+                    .child("Drop commits here to cherry-pick"),
+            ))
+            .when(show_targets, |list| {
+                let inspection=self.inspection().expect("drag context requires inspection");
+                let branches=inspection.refs.iter().filter(|r|r.name.starts_with("refs/heads/") && r.worktree.is_none() && r.name.strip_prefix("refs/heads/")!=inspection.status.branch.as_deref());
+                list.child(div().id("drop-commit-on-branch").max_h(px(150.)).flex_none().scroll_y()
+                    .children(std::iter::once(None).chain(branches.map(Some)).enumerate().map(|(row,branch)|{
+                        let target=branch.cloned();
+                        let label=branch.map_or_else(||"New branch…".to_owned(),|r|format!("Cherry-pick to {}",r.name.trim_start_matches("refs/heads/")));
+                        div().id(("cherry-target",row)).role(Role::Group).aria_label(label.clone()).px_2().py_1()
+                            .drag_over::<DraggedCommits>(move |style,_,_,_|style.bg(colors.selected))
+                            .on_drop(cx.listener(move |this,dragged:&DraggedCommits,_,cx|{
+                                if this.valid_history_drop(dragged,false) && target.as_ref().is_none_or(|r|this.inspection().is_some_and(|i|i.refs.contains(r))){
+                                    cx.emit(HistoryEvent::CherryPick{commits:dragged.commits.clone(),base:dragged.parent.clone(),branch:target.clone(),create:target.is_none()});
+                                }
+                            })).child(text!(label))
+                    })))
+            })
             .child(vertical_scrollbar(&self.lists.commit_scroll));
         div()
             .flex()
@@ -1878,6 +1934,7 @@ impl HistoryView {
                     )
                     .when(expanded, |panel| {
                         let start = commit.id.clone();
+                        let tag_start = start.clone();
                         let detach = commit.id.clone();
                         let when = crate::time::display(&commit.authored_at, self.date_style());
                         panel.child(
@@ -1913,11 +1970,22 @@ impl HistoryView {
                                         .pt_1()
                                         .child(button(
                                             "create-at-commit",
-                                            "Create branch or tag here…",
+                                            "Create branch from commit…",
                                             active,
                                             colors,
                                             cx.listener(move |_, _, _, cx| {
                                                 cx.emit(HistoryEvent::ToolsAtCommit(start.clone()))
+                                            }),
+                                        ))
+                                        .child(button(
+                                            "tag-at-commit",
+                                            "Create Tag…",
+                                            active,
+                                            colors,
+                                            cx.listener(move |_, _, _, cx| {
+                                                cx.emit(HistoryEvent::TagAtCommit(
+                                                    tag_start.clone(),
+                                                ))
                                             }),
                                         ))
                                         .child(button(
@@ -2518,16 +2586,37 @@ impl Shell {
             HistoryEvent::RowMenu(target, position) => {
                 self.show_row_menu(target.clone(), *position, window, cx)
             }
-            HistoryEvent::CherryPick { commits, base } => self.open_history_destination(
-                super::operations::HistoryDestination::CherryPick {
-                    commits: commits.clone(),
-                    base: base.clone(),
-                },
-                window,
-                cx,
-            ),
+            HistoryEvent::CherryPick {
+                commits,
+                base,
+                branch,
+                create,
+            } => {
+                self.open_history_destination(
+                    super::operations::HistoryDestination::CherryPick {
+                        commits: commits.clone(),
+                        base: base.clone(),
+                    },
+                    window,
+                    cx,
+                );
+                self.dialog.cherry_choice = branch.clone();
+                self.dialog.cherry_new = *create;
+                if *create {
+                    self.dialog.cherry_parent = base.clone();
+                    self.search.update(cx, |field, cx| {
+                        field.set_placeholder("New branch name", window, cx)
+                    });
+                }
+                cx.notify();
+            }
             HistoryEvent::Edit(edit) => self.preview_history_edit(edit.clone(), window, cx),
-            HistoryEvent::ToolsAtCommit(id) => self.open_tools_at_commit(id, window, cx),
+            HistoryEvent::ToolsAtCommit(id) => {
+                self.open_reference_dialog(Overlay::CreateBranch, Some(id.clone()), window, cx)
+            }
+            HistoryEvent::TagAtCommit(id) => {
+                self.open_reference_dialog(Overlay::CreateTag, Some(id.clone()), window, cx)
+            }
             HistoryEvent::Detach(id) => {
                 let detail = format!(
                     "Detach HEAD at {}. Create a branch to keep subsequent commits reachable.",
@@ -2870,6 +2959,17 @@ mod loaded_history_tests {
             offset,
             next: None,
         }
+    }
+
+    #[test]
+    fn reset_menu_uses_loaded_local_count_including_first_published_commit() {
+        let mut history = LoadedHistory::new(page(0, 1));
+        history.push(page(1, 3));
+        assert!(!history.resettable_row(0));
+        assert!(history.resettable_row(1));
+        assert!(history.resettable_row(2));
+        assert!(!history.resettable_row(3));
+        assert!(!LoadedHistory::new(page(1, 2)).resettable_row(1));
     }
 
     #[test]

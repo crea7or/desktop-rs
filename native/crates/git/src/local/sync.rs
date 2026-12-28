@@ -763,7 +763,7 @@ impl Git {
             && (protocol != "https" || address != url)
         {
             return Err(
-                "The tutorial credential is scoped to the reviewed HTTPS repository.".into(),
+                "The account credential is scoped to the reviewed HTTPS repository.".into(),
             );
         }
         let credential_tool = if fixed.is_some() {

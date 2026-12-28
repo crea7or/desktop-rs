@@ -60,6 +60,7 @@ impl Shell {
             self.session.select(repository)
         };
         let registration = self.registration(repository).cloned();
+        let sync_service = self.services.repositories.service.clone();
         let service = Arc::clone(&self.services.sessions);
         // Desktop knows a repository's remotes: read their configuration after the inspection
         // on the same worker, so it adds no Git process running alongside.
@@ -101,10 +102,13 @@ impl Shell {
                 .and_then(|(github, git, registration)| {
                     remote_facts(github.as_ref(), git.as_ref(), &registration, config)
                 });
-            (result, facts, fetched)
+            let preferences = registration
+                .as_ref()
+                .and_then(|r| sync_service.sync_preferences(r).ok());
+            (result, facts, fetched, preferences)
         });
         self.session_task = Some(cx.spawn_in(window, async move |weak, cx| {
-            let (result, facts, fetched) = worker.await;
+            let (result, facts, fetched, preferences) = worker.await;
             let _ = weak.update_in(cx, |shell, window, cx| {
                 let before = shell.inspection().cloned();
                 if !shell.session.publish(id, result) {
@@ -118,6 +122,7 @@ impl Shell {
                         shell.read_github_repository(repository, window, cx);
                     }
                 }
+                shell.remote_preferences = preferences;
                 shell.last_fetch = fetched.map(|time| (repository, time));
                 shell.session_task.take();
                 let after = shell.inspection().cloned();
@@ -125,7 +130,6 @@ impl Shell {
                     shell.startup_milestone("repository_shown");
                     shell.observe_tutorial(after, window, cx);
                     shell.unavailable_repositories.remove(&repository);
-                    shell.remember_recent_repository(repository);
                     if !refreshing
                         && let Some(registration) = shell.registration(repository).cloned()
                     {
@@ -133,13 +137,31 @@ impl Shell {
                     }
                     shell.error = None;
                     shell.changes.reconcile(&after.status.changes);
+                    if shell.overlay.is_none()
+                        && !shell.quitting
+                        && after.operation.as_ref().is_some_and(|op| {
+                            op.native_actions && op.phase == desktop_core::OperationPhase::Conflicts
+                        })
+                        && before
+                            .as_ref()
+                            .and_then(|i| i.operation.as_ref())
+                            .is_none_or(|op| op.phase != desktop_core::OperationPhase::Conflicts)
+                    {
+                        shell.tab = Tab::Changes;
+                        shell.open(Overlay::ConflictList, window, cx);
+                    }
                     shell.reconcile_partials(repository, &after.status);
                     if shell.refresh_pending.is_none() {
                         shell.retain_pending_local_tags(
                             repository,
                             |name, object| {
                                 after.refs.iter().any(|reference| {
-                                    reference.name == name && reference.object.as_str() == object
+                                    reference.name == name
+                                        && (reference.object.as_str() == object
+                                            || reference
+                                                .tag_commit
+                                                .as_ref()
+                                                .is_some_and(|commit| commit.as_str() == object))
                                 })
                             },
                             window,
@@ -233,6 +255,7 @@ impl Shell {
                 let readiness = weak.update_in(cx, |shell, _, _| {
                     (shell.active == Some(repository) && !shell.quitting).then(|| {
                         shell.activity().undisturbed()
+                            && shell.settings.value(Key::BackgroundFetch) == Value::Toggle(true)
                             && shell
                                 .inspection()
                                 .is_some_and(|inspection| inspection.operation.is_none())
@@ -341,6 +364,8 @@ impl Shell {
         let incoming = changes.clone();
         let (events, receiver) = async_channel::bounded(1);
         let initial = events.clone();
+        let filter = service.clone();
+        let watched = worktree.clone();
         let worker = cx.background_spawn(async move {
             service.watch(
                 &target,
@@ -370,6 +395,18 @@ impl Shell {
             while receiver.recv().await.is_ok() {
                 executor.timer(Duration::from_millis(200)).await;
                 let Some(change) = changes.lock().unwrap().take() else {
+                    continue;
+                };
+                // Check a whole batch off the UI and watcher threads. Events that
+                // arrive during the check stay queued for the next batch.
+                let filter = filter.clone();
+                let watched = watched.clone();
+                let Some(change) = cx
+                    .background_spawn(
+                        async move { filter.filter_watched_changes(&watched, change) },
+                    )
+                    .await
+                else {
                     continue;
                 };
                 if weak
@@ -441,41 +478,6 @@ fn paths_overlap(selected: &Path, reported: &Path, subtree: bool) -> bool {
         })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use desktop_core::{ChangeKind, GitPath, WorktreeChangePath};
-
-    #[test]
-    fn queued_changes_keep_all_paths_and_match_rename_sources_and_directories() {
-        let selected = Change {
-            path: GitPath::new(b"folder/new.txt".to_vec()),
-            original: Some(GitPath::new(b"old.txt".to_vec())),
-            kind: ChangeKind::Renamed,
-            index: b'R',
-            worktree: b'.',
-            submodule: None,
-        };
-        let path_change = |path: &str, subtree| {
-            RepositoryChange::Paths(
-                [WorktreeChangePath {
-                    path: path.into(),
-                    subtree,
-                }]
-                .into(),
-            )
-        };
-        let mut pending = Some(path_change("folder/new.txt.bak", true));
-        assert!(!affects_change(pending.as_ref().unwrap(), &selected));
-        assert!(!affects_change(&path_change("folder", false), &selected));
-        assert!(affects_change(&path_change("folder", true), &selected));
-        accumulate_change(&mut pending, path_change("old.txt", false));
-        assert!(affects_change(pending.as_ref().unwrap(), &selected));
-        accumulate_change(&mut pending, RepositoryChange::Unknown);
-        assert!(matches!(pending, Some(RepositoryChange::Unknown)));
-    }
-}
-
 /// When a repository last fetched, in seconds since 1970. Git leaves the file empty when a
 /// fetch fails.
 fn fetch_time(git_dir: &std::path::Path) -> Option<i64> {
@@ -510,4 +512,39 @@ fn remote_facts(
                 .is_some_and(|url| github.identify_remote(&remote.name, url).is_some())
         }),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use desktop_core::{ChangeKind, GitPath, WorktreeChangePath};
+
+    #[test]
+    fn queued_changes_keep_all_paths_and_match_rename_sources_and_directories() {
+        let selected = Change {
+            path: GitPath::new(b"folder/new.txt".to_vec()),
+            original: Some(GitPath::new(b"old.txt".to_vec())),
+            kind: ChangeKind::Renamed,
+            index: b'R',
+            worktree: b'.',
+            submodule: None,
+        };
+        let path_change = |path: &str, subtree| {
+            RepositoryChange::Paths(
+                [WorktreeChangePath {
+                    path: path.into(),
+                    subtree,
+                }]
+                .into(),
+            )
+        };
+        let mut pending = Some(path_change("folder/new.txt.bak", true));
+        assert!(!affects_change(pending.as_ref().unwrap(), &selected));
+        assert!(!affects_change(&path_change("folder", false), &selected));
+        assert!(affects_change(&path_change("folder", true), &selected));
+        accumulate_change(&mut pending, path_change("old.txt", false));
+        assert!(affects_change(pending.as_ref().unwrap(), &selected));
+        accumulate_change(&mut pending, RepositoryChange::Unknown);
+        assert!(matches!(pending, Some(RepositoryChange::Unknown)));
+    }
 }

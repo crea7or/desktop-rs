@@ -349,7 +349,7 @@ impl Shell {
                         colors,
                         cx.listener(|this, _, window, cx| {
                             this.dismiss_row_menu(window, cx);
-                            this.open_local_tools(window, cx);
+                            this.stash_all(window, cx);
                         }),
                     ))
                     .into_any_element()
@@ -420,6 +420,33 @@ impl Shell {
                 let revert = commits[0].id.clone();
                 panel
                     .child(self.inspection_action(
+                        "menu-cherry-pick", format!("Cherry-pick {} commit{}…",commits.len(),if single{""}else{"s"}), can_replay, colors,
+                        cx.listener(move |this, _, window, cx| {
+                            this.dismiss_row_menu(window, cx);
+                            this.open_history_destination(super::operations::HistoryDestination::CherryPick {
+                                commits: cherry_pick.clone(), base: base.clone(),
+                            }, window, cx);
+                        }),
+                    ))
+                    .child(self.inspection_action(
+                        "menu-reorder-commits", format!("Reorder {} commit{}…",commits.len(),if single{""}else{"s"}), can_edit, colors,
+                        cx.listener(move |this, _, window, cx| {
+                            this.dismiss_row_menu(window, cx);
+                            this.open_history_destination(super::operations::HistoryDestination::Reorder {
+                                commits: reorder.clone(), targets: reorder_targets.clone(),
+                            }, window, cx);
+                        }),
+                    ))
+                    .when(!single, |panel| panel.child(self.inspection_action(
+                        "menu-squash-commits", format!("Squash {} commits…",commits.len()), can_edit, colors,
+                        cx.listener(move |this, _, window, cx| {
+                            let mut commits = squash.clone();
+                            let Some(onto) = commits.pop() else { return };
+                            this.dismiss_row_menu(window, cx);
+                            this.preview_history_edit(desktop_core::HistoryEdit::Squash { commits, onto }, window, cx);
+                        }),
+                    )))
+                    .child(self.inspection_action(
                         "menu-copy-commits", if single { "Copy SHA" } else { "Copy SHAs" }, active, colors,
                         cx.listener(move |this, _, window, cx| {
                             this.dismiss_row_menu(window, cx);
@@ -433,33 +460,6 @@ impl Shell {
                             cx.write_to_clipboard(gpui::ClipboardItem::new_string(summaries.clone()));
                         }),
                     ))
-                    .child(self.inspection_action(
-                        "menu-cherry-pick", "Cherry-pick commits…", can_replay, colors,
-                        cx.listener(move |this, _, window, cx| {
-                            this.dismiss_row_menu(window, cx);
-                            this.open_history_destination(super::operations::HistoryDestination::CherryPick {
-                                commits: cherry_pick.clone(), base: base.clone(),
-                            }, window, cx);
-                        }),
-                    ))
-                    .child(self.inspection_action(
-                        "menu-reorder-commits", "Reorder commits…", can_edit, colors,
-                        cx.listener(move |this, _, window, cx| {
-                            this.dismiss_row_menu(window, cx);
-                            this.open_history_destination(super::operations::HistoryDestination::Reorder {
-                                commits: reorder.clone(), targets: reorder_targets.clone(),
-                            }, window, cx);
-                        }),
-                    ))
-                    .when(!single, |panel| panel.child(self.inspection_action(
-                        "menu-squash-commits", "Squash selected commits…", can_edit, colors,
-                        cx.listener(move |this, _, window, cx| {
-                            let mut commits = squash.clone();
-                            let Some(onto) = commits.pop() else { return };
-                            this.dismiss_row_menu(window, cx);
-                            this.preview_history_edit(desktop_core::HistoryEdit::Squash { commits, onto }, window, cx);
-                        }),
-                    )))
                     .when(single, |panel| panel.child(self.inspection_action(
                         "menu-revert-commit", "Revert changes in commit…", can_replay, colors,
                         cx.listener(move |this, _, window, cx| {
@@ -477,18 +477,51 @@ impl Shell {
                             && inspection.status.changes.iter().all(|change| !change.is_staged())
                             && history.current_history().is_some_and(|page| page.is_local(id));
                         let start = id.clone();
+                        let tag_start = id.clone();
+                        let tags = inspection.refs.iter().filter(|r| r.tag_commit.as_ref() == Some(id))
+                            .filter_map(|r| r.name.strip_prefix("refs/tags/").map(|name|(name,r)));
+
                         let detach = id.clone();
                         let reset = id.clone();
                         panel
                             .child(self.inspection_action(
-                                "menu-create-at-commit", "Create branch or tag here…", can_write, colors,
+                                "menu-create-at-commit", "Create branch from commit…", can_write, colors,
                                 cx.listener(move |this, _, window, cx| {
                                     this.dismiss_row_menu(window, cx);
-                                    this.open_tools_at_commit(&start, window, cx);
+                                    this.open_reference_dialog(Overlay::CreateBranch, Some(start.clone()), window, cx);
                                 }),
                             ))
-                            .when(!at_head, |menu| menu.child(self.inspection_action(
-                                "menu-checkout-commit", "Checkout commit…", can_write, colors,
+                            .child(self.inspection_action(
+                                "menu-tag-at-commit", "Create Tag…", can_write, colors,
+                                cx.listener(move |this, _, window, cx| {
+                                    this.dismiss_row_menu(window,cx);
+                                    this.open_reference_dialog(Overlay::CreateTag,Some(tag_start.clone()),window,cx);
+                                }),
+                            ))
+                            .children(tags.enumerate().flat_map(|(row,(name,reference))| {
+                                let copy = name.to_owned();
+                                let tag = reference.clone();
+                                let detail = format!("Delete the local tag {name}? Published tags will stay on the remote.");
+                                [
+                                    self.inspection_action(("copy-commit-tag",row),format!("Copy tag {name}"),true,colors,
+                                        cx.listener(move |shell,_,window,cx| {
+                                            shell.dismiss_row_menu(window,cx);
+                                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy.clone()));
+                                        })),
+                                    self.inspection_action(("delete-commit-tag",row),format!("Delete tag {name}…"),can_write,colors,
+                                        cx.listener(move |shell,_,window,cx| {
+                                            shell.dismiss_row_menu(window,cx);
+                                            shell.confirm_local(desktop_core::LocalAction::DeleteTag(tag.clone()),detail.clone(),window,cx);
+                                        })),
+                                ]
+                            }))
+                            .when(at_head,|menu|menu.child(self.inspection_action("menu-amend-commit","Amend commit…",can_write && !self.draft(cx).amend && inspection.status.branch.is_some(),colors,
+                                cx.listener(|this,_,window,cx|{
+                                    this.dismiss_row_menu(window,cx);
+                                    this.toggle_amend(window,cx);
+                                }))))
+                            .child(self.inspection_action(
+                                "menu-checkout-commit", "Checkout commit…", can_write && !at_head, colors,
                                 cx.listener(move |this, _, window, cx| {
                                     this.dismiss_row_menu(window, cx);
                                     this.confirm_local(
@@ -498,7 +531,7 @@ impl Shell {
                                         cx,
                                     );
                                 }),
-                            )))
+                            ))
                             .when(can_undo, |menu| menu.child(self.inspection_action(
                                 "menu-undo-commit", "Undo latest local commit…", can_write, colors,
                                 cx.listener(|this, _, window, cx| {
@@ -506,15 +539,15 @@ impl Shell {
                                     this.preview_undo_commit(window, cx);
                                 }),
                             )))
-                            .when(!at_head && inspection.status.upstream.is_none(), |menu| menu.child(self.inspection_action(
+                            .child(self.inspection_action(
                                 "menu-reset-commit", "Reset to commit…",
-                                can_write && inspection.status.branch.is_some() && inspection.status.changes.iter().all(|change| !change.is_staged()),
+                                can_write && !at_head && inspection.status.branch.is_some() && history.can_reset_selection(),
                                 colors,
                                 cx.listener(move |this, _, window, cx| {
                                     this.dismiss_row_menu(window, cx);
                                     this.preview_reset(reset.clone(), window, cx);
                                 }),
-                            )))
+                            ))
                     })
                     .into_any_element()
             }
@@ -965,6 +998,127 @@ impl Shell {
         }
     }
 
+    pub(super) fn conflict_list(&self, colors: Palette, cx: &Context<Self>) -> gpui::AnyElement {
+        let Some(inspection) = self.inspection() else {
+            return div().into_any_element();
+        };
+        let paths = inspection
+            .status
+            .changes
+            .iter()
+            .filter(|change| change.kind == desktop_core::ChangeKind::Conflicted);
+        let count = paths.clone().count();
+        let operation = inspection.operation.as_ref();
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(text!(format!(
+                "{count} unresolved {}. Review each file, then stage the resolution in Changes.",
+                if count == 1 { "file" } else { "files" }
+            )))
+            .children(paths.enumerate().map(|(index, change)| {
+                let key = change.key();
+                let path = change.path.clone();
+                let resolved = path.clone();
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(text!(path.to_string()))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(button(
+                                ("inspect-conflict", index),
+                                "Review in Changes",
+                                true,
+                                colors,
+                                cx.listener(move |this, _, window, cx| {
+                                    this.dismiss(window, cx);
+                                    this.run(Command::Changes, window, cx);
+                                    this.clear_file_filters(window, cx);
+                                    this.select_change(
+                                        &key,
+                                        Modifiers::default(),
+                                        None,
+                                        window,
+                                        cx,
+                                    );
+                                }),
+                            ))
+                            .child(button(
+                                ("stage-resolution", index),
+                                "Mark as resolved…",
+                                operation.is_some_and(|op| op.native_actions),
+                                colors,
+                                cx.listener(move |this, _, window, cx| {
+                                    this.dismiss(window, cx);
+                                    this.preview_operation_step(
+                                        desktop_core::OperationStep::Stage(resolved.clone()),
+                                        window,
+                                        cx,
+                                    );
+                                }),
+                            ))
+                            .child(button(
+                                ("edit-conflict", index),
+                                self.editor_label(),
+                                self.editor().is_some(),
+                                colors,
+                                cx.listener(move |this, _, window, cx| {
+                                    this.launch_editor(Some(path.clone()), window, cx);
+                                }),
+                            )),
+                    )
+            }))
+            .child(button(
+                "conflict-shell",
+                self.terminal_label(),
+                self.terminal_available(),
+                colors,
+                cx.listener(|this, _, window, cx| {
+                    this.dismiss(window, cx);
+                    this.open_in_terminal(window, cx);
+                }),
+            ))
+            .when(
+                operation.is_some_and(|op| op.native_actions && op.abort_available),
+                |panel| {
+                    panel.child(button(
+                        "abort-conflict",
+                        "Abort…",
+                        true,
+                        colors,
+                        cx.listener(|this, _, window, cx| {
+                            this.dismiss(window, cx);
+                            this.preview_operation_step(
+                                desktop_core::OperationStep::Abort,
+                                window,
+                                cx,
+                            );
+                        }),
+                    ))
+                },
+            )
+            .child(button(
+                "continue-conflicts",
+                "Continue",
+                count == 0
+                    && operation.is_some_and(|op| {
+                        op.native_actions
+                            && op.phase == desktop_core::OperationPhase::AwaitingContinuation
+                    }),
+                colors,
+                cx.listener(|this, _, window, cx| {
+                    this.dismiss(window, cx);
+                    this.preview_operation_step(desktop_core::OperationStep::Continue, window, cx);
+                }),
+            ))
+            .into_any_element()
+    }
+
     pub(super) fn inspect_view(
         &self,
         inspection: &Arc<Inspection>,
@@ -977,6 +1131,27 @@ impl Shell {
                 let files = self.change_view(inspection, active, colors, cx);
                 let review = if inspection.status.changes.is_empty() {
                     self.no_changes_view(inspection, active, colors, cx)
+                } else if self
+                    .changed_rows(inspection, &self.changes_filter.read(cx).value())
+                    .rows
+                    .is_empty()
+                {
+                    div()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .items_center()
+                        .justify_center()
+                        .child(text!("No files match your filters"))
+                        .child(button(
+                            "clear-empty-filters",
+                            "Clear filters",
+                            active,
+                            colors,
+                            cx.listener(|this, _, window, cx| this.clear_file_filters(window, cx)),
+                        ))
+                        .into_any_element()
                 } else if self.changes.highlighted.len() > 1 {
                     // Desktop shows no diff while several files are selected.
                     div()
@@ -1008,6 +1183,29 @@ impl Shell {
                     .flex_1()
                     .min_h_0()
                     .child(files)
+                    .when_some(
+                        inspection.status.branch.as_ref().and_then(|branch| {
+                            inspection.stashes.iter().find(|stash| {
+                                stash
+                                    .native_origin
+                                    .as_ref()
+                                    .or(stash.desktop_marker.as_ref())
+                                    == Some(branch)
+                            })
+                        }),
+                        |panel, entry| {
+                            let stash = entry.id.clone();
+                            panel.child(button(
+                                "branch-stash",
+                                "Stashed changes",
+                                active,
+                                colors,
+                                cx.listener(move |this, _, window, cx| {
+                                    this.open_stash_files(stash.clone(), window, cx);
+                                }),
+                            ))
+                        },
+                    )
                     .child(self.commit_form_view())
                     .child(self.undo_commit_bar(inspection, active, colors, cx))
                     .into_any_element();
@@ -1102,31 +1300,7 @@ impl Shell {
                                         active,
                                         colors,
                                         cx.listener(|this, _, window, cx| {
-                                            let key = this.inspection().and_then(|inspection| {
-                                                inspection
-                                                    .status
-                                                    .changes
-                                                    .iter()
-                                                    .find(|change| {
-                                                        change.kind
-                                                            == desktop_core::ChangeKind::Conflicted
-                                                    })
-                                                    .map(Change::key)
-                                            });
-                                            if let Some(key) = key {
-                                                this.run(Command::Changes, window, cx);
-                                                this.changes.filters.clear();
-                                                this.changes_filter.update(cx, |input, cx| {
-                                                    input.set_value("", window, cx)
-                                                });
-                                                this.select_change(
-                                                    &key,
-                                                    Modifiers::default(),
-                                                    None,
-                                                    window,
-                                                    cx,
-                                                );
-                                            }
+                                            this.open(Overlay::ConflictList,window,cx);
                                         }),
                                     ))
                                 })
@@ -1269,6 +1443,14 @@ impl Shell {
         });
         *kept = Some(Rc::clone(&rows));
         rows
+    }
+
+    fn clear_file_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.changes.filters.clear();
+        self.changes_filter
+            .update(cx, |field, cx| field.set_value("", window, cx));
+        window.focus(&self.changes_filter.focus_handle(cx), cx);
+        cx.notify();
     }
 
     fn change_view(
@@ -1460,20 +1642,22 @@ impl Shell {
                     .border_b_1()
                     .border_color(colors.border)
                     .bg(colors.surface_alt)
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .child(self.change_filter_button(active, colors, cx))
-                            .child(
-                                div().flex_1().min_w_0().child(
-                                    crate::controls::text_input(&self.changes_filter, colors)
-                                        .aria_label("Filter changed paths")
-                                        .rounded_l_none()
-                                        .disabled(!active),
+                    .when(self.filter_visible, |header| {
+                        header.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .child(self.change_filter_button(active, colors, cx))
+                                .child(
+                                    div().flex_1().min_w_0().child(
+                                        crate::controls::text_input(&self.changes_filter, colors)
+                                            .aria_label("Filter changed paths")
+                                            .rounded_l_none()
+                                            .disabled(!active),
+                                    ),
                                 ),
-                            ),
-                    )
+                        )
+                    })
                     .child(
                         div()
                             .id("changes-header")
@@ -1547,14 +1731,26 @@ impl Shell {
             // Desktop's `.hidden-changes-warning`, right above the commit form.
             .when(hidden_included > 0, |panel| {
                 panel.child(
-                    status(
-                        "hidden-included",
-                        format!("{hidden_included} included paths hidden by filters"),
-                        false,
-                        colors,
-                    )
-                    .px(px(10.))
-                    .py(px(5.)),
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .bg(colors.status_modified.opacity(0.16))
+                        .child(status(
+                            "hidden-included",
+                            format!("{hidden_included} included paths hidden by filters"),
+                            false,
+                            colors,
+                        ))
+                        .child(crate::controls::link_button(
+                            "show-all-included",
+                            "Clear filters",
+                            active,
+                            colors,
+                            cx.listener(|this, _, window, cx| this.clear_file_filters(window, cx)),
+                        ))
+                        .px(px(10.))
+                        .py(px(5.)),
                 )
             })
             .into_any_element()
@@ -2012,7 +2208,7 @@ impl Shell {
         div()
             .flex()
             .flex_col()
-            .gap_2()
+            .gap_1()
             .child(
                 div()
                     .flex()
@@ -2061,7 +2257,26 @@ impl Shell {
                             }
                         }),
                     ))
-                    .child(gpui::Text::new_inaccessible(label.into()))
+                    .child(
+                        div()
+                            .id(("filter-label", filter as usize))
+                            .flex_1()
+                            .min_w_0()
+                            .when(active, |row| {
+                                row.cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if this.overlay == Some(Overlay::ChangeListOptions)
+                                            && !this.quitting
+                                        {
+                                            if !this.changes.filters.remove(&filter) {
+                                                this.changes.filters.insert(filter);
+                                            }
+                                            cx.notify();
+                                        }
+                                    }))
+                            })
+                            .child(gpui::Text::new_inaccessible(label.into())),
+                    )
             }))
             .when(!self.changes.filters.is_empty(), |panel| {
                 panel.child(

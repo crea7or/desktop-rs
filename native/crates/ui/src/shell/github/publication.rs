@@ -13,6 +13,13 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.overlay != Some(Overlay::PullRequests) {
+            self.open_pull_requests(window, cx);
+            if let Some(state) = &mut self.dialog.github {
+                state.publish_when_ready = true;
+            }
+            return;
+        }
         let Some(state) = self
             .dialog
             .github

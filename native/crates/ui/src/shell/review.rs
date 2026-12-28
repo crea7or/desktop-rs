@@ -151,6 +151,7 @@ pub(super) struct ReviewState {
     scroll: DiffScroll,
     pub(super) notice: Option<&'static str>,
     options_open: bool,
+    line_options: bool,
     find_open: bool,
     /// Where Desktop's diff context menu was opened, while it is open.
     menu_at: Option<gpui::Point<gpui::Pixels>>,
@@ -879,7 +880,13 @@ impl Shell {
     }
 
     pub(super) fn show_diff_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.diff.update(cx, |diff, cx| diff.show_find(window, cx));
+        if self.overlay.is_none() {
+            // Find can be dispatched in the same input event that dismissed Edit.
+            self.diff.update(cx, |diff, cx| {
+                diff.context.overlay_open = false;
+                diff.show_find(window, cx)
+            });
+        }
     }
 
     pub(super) fn close_diff_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {

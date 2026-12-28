@@ -31,6 +31,7 @@ pub(super) struct CommitFormContext {
     /// The commit has a summary, typed or Desktop's for a single file.
     pub(super) summarized: bool,
     pub(super) github: bool,
+    sync: Option<desktop_core::SyncPreferences>,
     /// Whether "Propose commits" is offered, and if so whether it is available.
     pub(super) assisted: Option<bool>,
     /// Whether "Suggest commit message" is offered, and if so whether it is available.
@@ -52,7 +53,9 @@ pub(super) enum CommitEvent {
     /// Commit the working selection, as the Submit command does.
     Commit,
     Review(CommitScope),
+    PushAfterCommit,
     Identity,
+    Amend,
     GitHubCoauthors,
     Assisted,
     SuggestMessage,
@@ -266,8 +269,8 @@ impl CommitForm {
                                     "Stop amending",
                                     active,
                                     colors,
-                                    cx.listener(|form, _, _, cx| {
-                                        form.draft.amend = false;
+                                    cx.listener(|_, _, _, cx| {
+                                        cx.emit(CommitEvent::Amend);
                                         cx.notify();
                                     }),
                                 )),
@@ -400,7 +403,11 @@ impl CommitForm {
                     !busy,
                     colors,
                     cx.listener(move |form, _, _, cx| {
-                        toggle(&mut form.draft);
+                        if id == "commit-option-amend" {
+                            cx.emit(CommitEvent::Amend);
+                        } else {
+                            toggle(&mut form.draft);
+                        }
                         form.commit_options_at = None;
                         cx.notify();
                     }),
@@ -443,6 +450,38 @@ impl CommitForm {
                     cx.notify();
                 }
             }))
+            .child(
+                crate::controls::menu_item(
+                    "commit-push-after",
+                    "Push after committing",
+                    !busy && context.sync.is_some(),
+                    colors,
+                    cx.listener(|form, _, _, cx| {
+                        form.commit_options_at = None;
+                        cx.emit(CommitEvent::PushAfterCommit);
+                        cx.notify();
+                    }),
+                )
+                .role(Role::MenuItemCheckBox)
+                .aria_toggled(if context.sync.is_some_and(|p| p.push_after_commit) {
+                    Toggled::True
+                } else {
+                    Toggled::False
+                })
+                .flex_row_reverse()
+                .when(context.sync.is_some_and(|p| p.push_after_commit), |row| {
+                    row.child(crate::controls::octicon(
+                        crate::controls::Octicon::CHECK,
+                        colors.text,
+                    ))
+                }),
+            )
+            .child(item(
+                "commit-bypass-hooks",
+                "Bypass commit hooks",
+                self.draft.bypass_hooks,
+                |draft| draft.bypass_hooks = !draft.bypass_hooks,
+            ))
             .child(item(
                 "commit-option-sign-off",
                 "Add Signed-off-by trailer",
@@ -540,6 +579,7 @@ impl Shell {
             summarized: self.effective_summary(cx).is_some(),
             summary_hint: matches!(self.settings.value(Key::CommitLength), Value::Toggle(true)),
             github: self.services.github.is_some(),
+            sync: self.remote_preferences,
             assisted: self
                 .assisted_source()
                 .is_some()
@@ -699,6 +739,89 @@ impl Shell {
         self.commit.clone().into_any_element()
     }
 
+    pub(super) fn author_card(&self, colors: Palette, cx: &Context<Self>) -> gpui::AnyElement {
+        let author = self
+            .commit_author
+            .as_ref()
+            .filter(|(id, _)| Some(*id) == self.active)
+            .and_then(|(_, author)| author.as_ref());
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(text!(author.map_or_else(
+                || "No commit author configured".to_owned(),
+                |person| format!("{} <{}>", person.name, person.email)
+            )))
+            .child(crate::controls::link_button(
+                "global-author",
+                "Global Git settings",
+                true,
+                colors,
+                cx.listener(|this, _, window, cx| {
+                    this.open(Overlay::Preferences, window, cx);
+                    this.section = Section::Git;
+                }),
+            ))
+            .child(crate::controls::link_button(
+                "repo-author",
+                "Repository settings",
+                true,
+                colors,
+                cx.listener(|this, _, window, cx| {
+                    this.open_remotes(window, cx);
+                    this.settings_tab = super::repository_settings::SettingsTab::GitConfig;
+                }),
+            ))
+            .child(button(
+                "managed-author",
+                "Edit commit identity…",
+                true,
+                colors,
+                cx.listener(|this, _, window, cx| this.open_commit_identity(window, cx)),
+            ))
+            .into_any_element()
+    }
+
+    pub(super) fn toggle_amend(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.draft(cx).amend {
+            self.commit.update(cx, |form, cx| {
+                if let Some((_, draft)) = form.draft.before_amend.take() {
+                    form.draft = *draft;
+                }
+                form.draft.amend = false;
+                cx.notify();
+            });
+        } else {
+            let Some(inspection) = self.inspection() else {
+                return;
+            };
+            let Some(head) = inspection.status.head.clone() else {
+                return;
+            };
+            let Some(commit) = inspection.history.commits.first().filter(|c| c.id == head) else {
+                self.notice = Some("Refresh History before amending the latest commit.".into());
+                cx.notify();
+                return;
+            };
+            let mut draft = CommitDraft::new(window, cx);
+            draft.amend = true;
+            draft.summary.update(cx, |field, cx| {
+                field.set_value(commit.summary.clone(), window, cx)
+            });
+            draft.description.update(cx, |field, cx| {
+                field.set_value(commit.body.clone(), window, cx)
+            });
+            let old = self.replace_draft(draft, cx);
+            self.commit.update(cx, |form, cx| {
+                form.draft.before_amend = Some((head, Box::new(old)));
+                cx.notify();
+            });
+        }
+        self.run(Command::Changes, window, cx);
+        cx.notify();
+    }
+
     pub(super) fn on_commit_event(
         &mut self,
         _: &Entity<CommitForm>,
@@ -707,9 +830,16 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         match event {
+            CommitEvent::Amend => self.toggle_amend(window, cx),
             CommitEvent::Commit => self.run(Command::Submit, window, cx),
             CommitEvent::Review(scope) => self.preview_local_commit(*scope, window, cx),
-            CommitEvent::Identity => self.open_commit_identity(window, cx),
+            CommitEvent::PushAfterCommit => {
+                if let Some(sync) = self.remote_preferences {
+                    self.confirm_local(desktop_core::LocalAction::SetSyncPreferences(desktop_core::SyncPreferences{push_after_commit:!sync.push_after_commit,..sync}),
+                        if sync.push_after_commit{"Turn off push after committing for this repository."}else{"Push new commits to this repository’s configured upstream after committing."}.into(),window,cx);
+                }
+            }
+            CommitEvent::Identity => self.open(Overlay::AuthorCard, window, cx),
             CommitEvent::GitHubCoauthors => self.open_github_coauthors(window, cx),
             CommitEvent::Assisted => self.open_assisted_consent(window, cx),
             CommitEvent::SuggestMessage => self.open_message_suggestion(window, cx),

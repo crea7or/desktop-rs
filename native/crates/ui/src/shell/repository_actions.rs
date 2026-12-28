@@ -29,7 +29,12 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         if self.repository_command_ready() {
-            self.sync(kind, None, window, cx);
+            if kind == SyncKind::Push && self.active_remote_facts().is_some_and(|facts| !facts.any)
+            {
+                self.open_github_publication(window, cx);
+            } else {
+                self.sync(kind, None, window, cx);
+            }
         }
     }
 
@@ -74,12 +79,7 @@ impl Shell {
     }
 
     pub(super) fn github_page_available(&self) -> bool {
-        self.services.github.is_some()
-            && self
-                .dialog
-                .github
-                .as_ref()
-                .is_some_and(|state| state.has_selected_remote())
+        self.services.github.is_some() && self.github_repository.is_some()
     }
 
     pub(super) fn view_on_github(&mut self, cx: &mut Context<Self>) {
@@ -123,10 +123,13 @@ impl Shell {
         let on_github = self.github_page_available();
         let where_remote = if on_github { "GitHub" } else { "the remote" };
         let stash = status.branch.as_deref().filter(|branch| {
-            inspection
-                .stashes
-                .iter()
-                .any(|stash| stash.desktop_marker.as_deref() == Some(*branch))
+            inspection.stashes.iter().any(|stash| {
+                stash
+                    .native_origin
+                    .as_deref()
+                    .or(stash.desktop_marker.as_deref())
+                    == Some(*branch)
+            })
         });
         let primary: Option<gpui::Stateful<Div>> = match (&status.branch, status.divergence) {
             (Some(_), _) if stash.is_some() => Some(
@@ -139,7 +142,7 @@ impl Shell {
                     true,
                     active,
                     colors,
-                    cx.listener(|shell, _, window, cx| shell.open(Overlay::Stashes, window, cx)),
+                    cx.listener(|shell, _, window, cx| shell.extra_action("ShowStashes",window,cx)),
                 ),
             ),
             // Desktop offers to publish the whole repository while it has no remote.
@@ -387,7 +390,12 @@ impl Shell {
     ) -> gpui::AnyElement {
         let idle = self.activity().navigable();
         let mut actions: Vec<gpui::AnyElement> = Vec::new();
-        if self.services.github.is_some() {
+        if self
+            .services
+            .github
+            .as_ref()
+            .is_some_and(|service| !service.accounts("https://github.com").is_empty())
+        {
             actions.push(
                 large_action(
                     "github-tutorial-empty",
@@ -441,18 +449,23 @@ impl Shell {
             )
             .into_any_element(),
         );
-        actions.push(
-            large_action(
-                "choose-demo",
-                Octicon::REPO,
-                "Choose a recent repository…",
-                false,
-                self.command_enabled(Command::Repositories),
-                colors,
-                cx.listener(|shell, _, window, cx| shell.run(Command::Repositories, window, cx)),
-            )
-            .into_any_element(),
-        );
+
+        if !self.services.repositories.registrations.is_empty() {
+            actions.push(
+                large_action(
+                    "choose-demo",
+                    Octicon::REPO,
+                    "Choose a recent repository…",
+                    false,
+                    self.command_enabled(Command::Repositories),
+                    colors,
+                    cx.listener(|shell, _, window, cx| {
+                        shell.run(Command::Repositories, window, cx)
+                    }),
+                )
+                .into_any_element(),
+            );
+        }
         div()
             .id("no-repositories")
             .relative()
@@ -460,7 +473,7 @@ impl Shell {
             .min_h_0()
             .overflow_hidden()
             .flex()
-            .items_center()
+            .items_center().justify_center()
             .p(px(60.))
             .child(
                 gpui::img(crate::illustrations::welcome_left_top())
@@ -487,7 +500,7 @@ impl Shell {
                     .aria_label("Let's get started!")
                     .flex()
                     .flex_col()
-                    .flex_1()
+                    .w(px(378.))
                     .min_w_0()
                     .child(
                         div()
@@ -501,21 +514,11 @@ impl Shell {
                                     .type_display()
                                     .child(text!("Let's get started!")),
                             )
-                            .child(text!("Add a repository to start collaborating"))
-                            .map(|header| {
-                                let access = &self.services.repositories;
-                                header.child(
-                                    div()
-                                        .pt_1()
-                                        .type_small()
-                                        .text_color(colors.muted)
-                                        .child(text!(access.tool_label.clone())),
-                                )
-                            }),
+                            .child(text!("Add a repository to start collaborating")),
                     )
                     .child(
                         div()
-                            .w(gpui::relative(0.5))
+                            .w_full()
                             .min_w(px(320.))
                             .flex()
                             .flex_col()

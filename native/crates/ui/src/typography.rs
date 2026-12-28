@@ -1,7 +1,7 @@
 //! Every text style the app uses: Desktop's type scale (`app/styles/_variables.scss`). Views
 //! name a style; they never set a font size themselves.
 
-use gpui::{FontWeight, Styled, px};
+use gpui::{FontWeight, Styled, rems};
 
 /// `--font-size`: body text, controls and lists.
 pub const BODY: f32 = 12.;
@@ -20,15 +20,15 @@ pub const LINE_HEIGHT: f32 = 1.5;
 
 pub(crate) trait Typography: Styled {
     fn type_body(self) -> Self {
-        self.text_size(px(BODY))
+        self.text_size(rems(1.))
     }
 
     fn type_small(self) -> Self {
-        self.text_size(px(SMALL))
+        self.text_size(rems(SMALL / BODY))
     }
 
     fn type_micro(self) -> Self {
-        self.text_size(px(MICRO)).type_strong()
+        self.text_size(rems(MICRO / BODY)).type_strong()
     }
 
     /// `--font-weight-semibold`, at the size around it.
@@ -37,15 +37,17 @@ pub(crate) trait Typography: Styled {
     }
 
     fn type_title(self) -> Self {
-        self.text_size(px(TITLE)).type_strong()
+        self.text_size(rems(TITLE / BODY)).type_strong()
     }
 
     fn type_heading(self) -> Self {
-        self.text_size(px(HEADING)).font_weight(FontWeight::LIGHT)
+        self.text_size(rems(HEADING / BODY))
+            .font_weight(FontWeight::LIGHT)
     }
 
     fn type_display(self) -> Self {
-        self.text_size(px(DISPLAY)).font_weight(FontWeight::LIGHT)
+        self.text_size(rems(DISPLAY / BODY))
+            .font_weight(FontWeight::LIGHT)
     }
 }
 

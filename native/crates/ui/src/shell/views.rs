@@ -28,7 +28,13 @@ impl Shell {
         let repository_left = TOOLBAR_PADDING + MENU_WIDTH + TOOLBAR_GAP;
         // Desktop sizes the repository button, and its foldout, to the sidebar.
         let repository_width = self.sidebar() as f32;
-        let branch_left = repository_left + repository_width + TOOLBAR_GAP;
+        let worktree_left = repository_left + repository_width + TOOLBAR_GAP;
+        let branch_left = worktree_left
+            + if self.worktree_label().is_some() {
+                165. + TOOLBAR_GAP
+            } else {
+                0.
+            };
         let sync_left = branch_left + BRANCH_WIDTH + TOOLBAR_GAP;
         let is_row_menu = overlay == Overlay::RowMenu;
         // Menus get menu semantics and arrow-key navigation.
@@ -38,7 +44,22 @@ impl Shell {
         );
         let viewport = window.viewport_size();
         let toolbar_bottom = toolbar_bottom();
+        let reorder = overlay == Overlay::HistoryDestination
+            && matches!(
+                self.dialog.history_destination,
+                Some(super::operations::HistoryDestination::Reorder { .. })
+            );
+        let publishing = self
+            .dialog
+            .github
+            .as_ref()
+            .is_some_and(|state| state.publishing());
         let popup = match overlay {
+            Overlay::HistoryDestination if reorder => Some((
+                px(repository_left),
+                toolbar_bottom + px(33.),
+                px(repository_width),
+            )),
             // In the menu bar, Desktop opens one menu pane under its button.
             Overlay::Menu if super::title_bar::TITLE_BAR => {
                 let left = self
@@ -47,23 +68,41 @@ impl Shell {
                     .find(|(section, _, _)| *section == self.menu_section)
                     .map_or(0., |(_, left, _)| left);
                 // The overlay layer starts under the title bar (see below), so this is its top.
-                Some((px(left), px(0.), px(270.)))
+                Some((
+                    px(left),
+                    px(0.),
+                    px(match self.menu_section {
+                        app_menu::MenuSection::File => 205.,
+                        app_menu::MenuSection::Edit => 150.,
+                        app_menu::MenuSection::View => 224.,
+                        app_menu::MenuSection::Repository => 268.,
+                        app_menu::MenuSection::Branch => 321.,
+                        app_menu::MenuSection::Help => 215.,
+                    } * (self.scale as f32 / 100.).max(1.)),
+                ))
             }
             Overlay::Menu => Some((px(TOOLBAR_PADDING), toolbar_bottom, px(470.))),
             Overlay::Repositories => {
                 Some((px(repository_left), toolbar_bottom, px(repository_width)))
             }
-            Overlay::Worktrees => Some((px(repository_left), toolbar_bottom, px(394.))),
-            Overlay::Branches => Some((px(branch_left), toolbar_bottom, px(400.))),
+            Overlay::CompareBranches => Some((
+                px(repository_left),
+                toolbar_bottom + px(33.),
+                px(repository_width),
+            )),
+            Overlay::Worktrees => Some((px(worktree_left), toolbar_bottom, px(394.))),
+            Overlay::Branches => Some((px(branch_left), toolbar_bottom, px(365.))),
             // Desktop lists pull requests in the same foldout, under its second tab.
-            Overlay::PullRequests => Some((px(branch_left), toolbar_bottom, px(480.))),
+            Overlay::PullRequests if !publishing => {
+                Some((px(branch_left), toolbar_bottom, px(480.)))
+            }
             Overlay::SyncActions => Some((px(sync_left), toolbar_bottom, px(210.))),
             Overlay::AiCommands => Some((self.commands_left.get(), toolbar_bottom, px(280.))),
             // Desktop's filter options popover, under the button left of the changes filter.
             Overlay::ChangeListOptions => Some((
                 px(8.),
                 toolbar_bottom + px(metrics::TAB_BAR_HEIGHT + 8. + metrics::CONTROL_HEIGHT + 4.),
-                px(260.),
+                px(200.),
             )),
             Overlay::RowMenu => self.dialog.row_menu.as_ref().map(|menu| {
                 let position = menu.position;
@@ -82,6 +121,7 @@ impl Shell {
                 Overlay::Menu => "Application menu",
                 Overlay::Repositories => "Choose repository",
                 Overlay::Branches => "Repository references",
+                Overlay::PullRequests if publishing => "Publish repository",
                 Overlay::PullRequests => "Pull requests",
                 Overlay::GitHubTutorial => "GitHub tutorial",
                 Overlay::CompareBranches => "Compare with branch",
@@ -99,6 +139,7 @@ impl Shell {
                 },
                 Overlay::Worktrees => "Worktrees",
                 Overlay::CreateWorktree => "New linked worktree",
+                Overlay::MoveWorktree if self.dialog.rename_worktree => "Rename worktree",
                 Overlay::MoveWorktree => "Move linked worktree",
                 Overlay::RemoveWorktree => "Remove linked worktree?",
                 Overlay::ChangeListOptions => "Change list options",
@@ -108,7 +149,13 @@ impl Shell {
                     .as_ref()
                     .map_or("Row actions", |menu| menu.title()),
                 Overlay::ForgetMissing | Overlay::ForgetLocal => "Forget repository?",
-                Overlay::RepositoryAlias => "Repository alias",
+                Overlay::OpenWith => "Open with",
+                Overlay::RepositoryAlias
+                    if self.dialog_repository().is_some_and(|r| r.alias.is_some()) =>
+                {
+                    "Change repository alias"
+                }
+                Overlay::RepositoryAlias => "Create repository alias",
                 // Desktop's names: Options on Windows and Linux, Settings on macOS.
                 Overlay::Preferences if cfg!(target_os = "macos") => "Settings",
                 Overlay::Preferences => "Options",
@@ -130,7 +177,37 @@ impl Shell {
                 {
                     "Undo commit"
                 }
-                Overlay::ConfirmLocal => "Confirm local Git action",
+                Overlay::ConfirmLocal
+                    if self.dialog.local_confirmation.as_ref().is_some_and(
+                        |(_, request, _)| matches!(request.action, LocalAction::DeleteTag(_)),
+                    ) =>
+                {
+                    "Delete tag"
+                }
+                Overlay::ConfirmLocal => {
+                    self.dialog
+                        .local_confirmation
+                        .as_ref()
+                        .and_then(|(_, request, _)| match request.action {
+                            LocalAction::StashAndSwitch(_) | LocalAction::SwitchBranch { .. } => {
+                                Some("Switch branch")
+                            }
+                            LocalAction::Stash { .. } if self.current_branch_stash().is_some() => {
+                                Some("Overwrite stash?")
+                            }
+                            LocalAction::DiscardFiles { ref paths, .. }
+                                if paths.len() == request.expected.changes.len() =>
+                            {
+                                Some("Confirm discard all changes")
+                            }
+                            LocalAction::DiscardFiles { .. } => Some("Discard changes?"),
+                            LocalAction::DiscardLines(_) => Some("Discard selected lines?"),
+                            LocalAction::DeleteBranch(_)
+                            | LocalAction::DeleteCurrentBranch { .. } => Some("Delete branch?"),
+                            _ => local_action_label(&request.action),
+                        })
+                        .unwrap_or("Confirm local Git action")
+                }
                 Overlay::AssistedConsent => "Review proposal request",
                 Overlay::CopilotSuggestion => self.suggestion_title(),
                 Overlay::LocalTools => "Local repository actions",
@@ -144,7 +221,13 @@ impl Shell {
                 Overlay::PendingTags => "Pending remote tags",
                 Overlay::RemoteEditor => "Edit repository remote",
                 Overlay::Recovery => "Review interrupted Git write",
+                Overlay::ConflictList => "Resolve conflicts",
+                Overlay::AuthorCard => "Commit author",
                 Overlay::CommitIdentity => "Commit identity",
+                Overlay::CreateTag => "Create a tag",
+                Overlay::CreateBranch => "Create a branch",
+                Overlay::RenameBranch => "Rename branch",
+                Overlay::AddLocal => "Add local repository",
                 Overlay::CreateLocal => "Create a new repository",
                 Overlay::CloneLocal => "Clone a repository",
                 Overlay::Credentials => "Sign in to Git",
@@ -174,6 +257,7 @@ impl Shell {
             | Overlay::MergeBranches
             | Overlay::SquashBranches
             | Overlay::RebaseBranches => self.picker(overlay, colors, cx),
+            Overlay::PullRequests if publishing => self.pull_requests_view(colors, cx),
             Overlay::PullRequests => div()
                 .flex()
                 .flex_col()
@@ -196,14 +280,17 @@ impl Shell {
                 // Desktop's confirm-remove-repository: the path in a Ref chip.
                 let registration = match overlay {
                     Overlay::ForgetMissing => self.missing_registration(),
-                    _ => self.active.and_then(|id| self.registration(id)),
+                    _ => self.dialog_repository(),
                 };
                 div()
                     .flex()
                     .flex_col()
                     .items_start()
                     .gap_2()
-                    .child(text!("The repository will be removed from Desktop Native:"))
+                    .child(text!(format!(
+                        "Remove {} from Desktop Native?",
+                        registration.map(registration_label).unwrap_or_default()
+                    )))
                     .when_some(registration, |body, registration| {
                         body.child(crate::controls::ref_chip(
                             "remove-repository-path",
@@ -226,12 +313,29 @@ impl Shell {
                 .flex_col()
                 .gap_2()
                 .child(crate::controls::text_input(&self.search, colors).aria_label("Display name"))
+                .when(
+                    self.dialog_repository().is_some_and(|r| r.alias.is_some()),
+                    |panel| {
+                        panel.child(crate::controls::link_button(
+                            "remove-alias",
+                            "Remove alias",
+                            !self.registration_edit,
+                            colors,
+                            cx.listener(|this, _, window, cx| {
+                                this.search
+                                    .update(cx, |input, cx| input.set_value("", window, cx));
+                                this.save_repository_alias(window, cx);
+                            }),
+                        ))
+                    },
+                )
                 .child(
                     div()
                         .text_color(colors.muted)
                         .child(text!("Leave blank to use the folder name.")),
                 )
                 .into_any_element(),
+            Overlay::OpenWith => self.open_with_view(colors, cx),
             Overlay::Preferences => self.preferences(colors, cx),
             Overlay::Error => crate::controls::banner(
                 "dialog-error",
@@ -240,7 +344,7 @@ impl Shell {
                 colors,
             )
             .into_any_element(),
-            Overlay::ConfirmLocal => self.local_confirmation_view(),
+            Overlay::ConfirmLocal => self.local_confirmation_view(colors, cx),
             Overlay::AssistedConsent => self.assisted_consent_view(colors),
             Overlay::CopilotSuggestion => self.suggestion_view(colors, cx),
             Overlay::LocalTools => self.local_tools(colors, cx),
@@ -252,14 +356,57 @@ impl Shell {
             Overlay::AiCommandResult => self.ai_command_result(colors, cx),
             Overlay::ChangeListOptions => self.change_list_options(colors, cx),
             Overlay::Worktrees => self.worktree_list_view(colors, cx),
-            Overlay::CreateWorktree => self.create_worktree_view(colors),
+            Overlay::CreateWorktree => self.create_worktree_view(colors, cx),
             Overlay::MoveWorktree | Overlay::RemoveWorktree => self.edit_worktree_view(colors, cx),
             Overlay::RowMenu => self.row_menu_view(colors, cx),
             Overlay::Remotes => self.repository_settings_view(colors, cx),
             Overlay::PendingTags => self.pending_tags_view(colors, cx),
             Overlay::RemoteEditor => self.remote_editor_view(colors, cx),
             Overlay::Recovery => self.recovery_view(colors, cx),
+            Overlay::ConflictList => self.conflict_list(colors, cx),
+            Overlay::AuthorCard => self.author_card(colors, cx),
             Overlay::CommitIdentity => self.commit_identity_view(colors, cx),
+            Overlay::CreateTag | Overlay::CreateBranch | Overlay::RenameBranch => {
+                self.reference_dialog(colors, cx)
+            }
+            Overlay::AddLocal => crate::controls::field("Local path", colors)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div().flex_1().min_w_0().child(
+                                crate::controls::text_input(&self.search, colors)
+                                    .aria_label("Local path"),
+                            ),
+                        )
+                        .child(button(
+                            "add-local-choose",
+                            "Choose…",
+                            true,
+                            colors,
+                            cx.listener(|shell, _, window, cx| {
+                                shell.choose_create_parent(window, cx)
+                            }),
+                        )),
+                )
+                .when(!self.search.read(cx).value().trim().is_empty(), |form| {
+                    form.child(crate::controls::link_button(
+                        "create-in-selected-folder",
+                        "Create a repository here instead…",
+                        self.activity().idle(),
+                        colors,
+                        cx.listener(|this, _, window, cx| {
+                            let path = this.search.read(cx).value().trim().to_owned();
+                            this.open_create_local(window, cx);
+                            this.create_in_existing = true;
+                            this.search
+                                .update(cx, |input, cx| input.set_value(path, window, cx));
+                        }),
+                    ))
+                })
+                .into_any_element(),
             Overlay::CreateLocal => self.create_local_view(colors, cx),
             Overlay::CloneLocal => self.clone_local_view(colors, cx),
             Overlay::Credentials => self.credential_view(colors, cx),
@@ -278,8 +425,22 @@ impl Shell {
         );
         let dismiss_only = primary.is_none() || primary_free(overlay);
         let width = match overlay {
+            Overlay::PullRequests if publishing => 500.,
             Overlay::PullRequests => 680.,
             Overlay::Preferences | Overlay::Remotes | Overlay::EditAiCommands => 600.,
+            Overlay::CloneLocal => 500.,
+            Overlay::OpenWith
+            | Overlay::CreateLocal
+            | Overlay::AddLocal
+            | Overlay::CreateTag
+            | Overlay::CreateBranch
+            | Overlay::RenameBranch => 400.,
+            Overlay::MergeBranches
+            | Overlay::SquashBranches
+            | Overlay::RebaseBranches
+            | Overlay::ForgetLocal
+            | Overlay::ForgetMissing
+            | Overlay::RepositoryAlias => 450.,
             _ => 520.,
         };
         let description = match overlay {
@@ -306,8 +467,22 @@ impl Shell {
             .a11y_synthetic_children(|tree| tree.parent_node().set_modal())
             .track_focus(&self.overlay_focus)
             .tab_group()
-            .when(!is_popup, |dialog| {
+            .when(!is_popup || reorder, |dialog| {
                 dialog.on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                    if let Some(super::operations::HistoryDestination::Reorder { targets, .. }) =
+                        &this.dialog.history_destination
+                        && this.overlay == Some(Overlay::HistoryDestination)
+                        && matches!(event.keystroke.key.as_str(), "up" | "down")
+                    {
+                        this.dialog.reorder_index = if event.keystroke.key == "up" {
+                            this.dialog.reorder_index.saturating_sub(1)
+                        } else {
+                            (this.dialog.reorder_index + 1).min(targets.len())
+                        };
+                        cx.notify();
+                        cx.stop_propagation();
+                        return;
+                    }
                     if event.keystroke.key == "enter"
                         && !event.keystroke.modifiers.modified()
                         && this.overlay_focus.is_focused(window)
@@ -357,10 +532,15 @@ impl Shell {
                     // Desktop's repository and branch foldouts reach the bottom of the window.
                     .map(|foldout| {
                         let room = (viewport.height - top).max(px(0.));
-                        if matches!(
-                            overlay,
-                            Overlay::Repositories | Overlay::Branches | Overlay::PullRequests
-                        ) {
+                        if reorder
+                            || matches!(
+                                overlay,
+                                Overlay::Repositories
+                                    | Overlay::CompareBranches
+                                    | Overlay::Branches
+                                    | Overlay::PullRequests
+                            )
+                        {
                             foldout.h(room)
                         } else {
                             foldout.max_h(px(if is_row_menu { 460. } else { 560. }).min(room))
@@ -371,7 +551,10 @@ impl Shell {
                         !is_menu
                             && !matches!(
                                 overlay,
-                                Overlay::Repositories | Overlay::Branches | Overlay::PullRequests
+                                Overlay::Repositories
+                                    | Overlay::CompareBranches
+                                    | Overlay::Branches
+                                    | Overlay::PullRequests
                             ),
                         |foldout| foldout.p_2().gap_2(),
                     )
@@ -389,6 +572,15 @@ impl Shell {
             // Desktop's dialog: header with title and close, scrolling body, button footer.
             None => frame
                 .w(px(width))
+                .when(overlay == Overlay::Preferences, |frame| frame.h(px(618.)))
+                .when(overlay == Overlay::Remotes, |frame| frame.h(px(424.)))
+                .when(
+                    matches!(
+                        overlay,
+                        Overlay::MergeBranches | Overlay::SquashBranches | Overlay::RebaseBranches
+                    ),
+                    |frame| frame.h(px(466.)),
+                )
                 .max_w(viewport.width - px(32.))
                 .max_h((viewport.height - px(64.)).max(px(120.)))
                 .rounded(px(crate::controls::metrics::BUTTON_RADIUS))
@@ -403,8 +595,8 @@ impl Shell {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .px_4()
-                            .py(px(10.))
+                            .px(px(20.))
+                            .py(px(12.))
                             .border_b_1()
                             .border_color(colors.border)
                             .bg(colors.surface_alt)
@@ -438,7 +630,8 @@ impl Shell {
                         .id("dialog-content")
                         .flex_1()
                         .min_h_0()
-                        .p_4()
+                        .p(px(20.))
+                        .when(overlay == Overlay::CreateTag, |body| body.pb(px(32.)))
                         .flex()
                         .flex_col()
                         .gap_3()
@@ -471,6 +664,7 @@ impl Shell {
                         .when_some(
                             self.merge_choice_status(overlay),
                             |footer, (status, ready)| {
+                                let ready = ready && self.merge_preview_clean();
                                 footer.child(
                                     div()
                                         .id("merge-status")
@@ -505,17 +699,18 @@ impl Shell {
                             });
                             let label = if dismiss_only { "Close" } else { "Cancel" };
                             // Desktop's About closes with its default (blue) button.
-                            let close = if overlay == Overlay::About {
-                                crate::controls::primary_button(
-                                    "dialog-close",
-                                    label,
-                                    !self.quitting,
-                                    colors,
-                                    close,
-                                )
-                            } else {
-                                button("dialog-close", label, !self.quitting, colors, close)
-                            };
+                            let close =
+                                if overlay == Overlay::About || self.cancel_is_default(overlay) {
+                                    crate::controls::primary_button(
+                                        "dialog-close",
+                                        label,
+                                        !self.quitting,
+                                        colors,
+                                        close,
+                                    )
+                                } else {
+                                    button("dialog-close", label, !self.quitting, colors, close)
+                                };
                             footer.children(primary).child(
                                 close
                                     .flex_none()
@@ -636,7 +831,14 @@ impl Shell {
         motion::presence(
             "dialog-backdrop",
             self.overlay
-                .filter(|overlay| !overlay.is_popup())
+                .filter(|overlay| {
+                    !overlay.is_popup()
+                        && !(*overlay == Overlay::HistoryDestination
+                            && matches!(
+                                self.dialog.history_destination,
+                                Some(super::operations::HistoryDestination::Reorder { .. })
+                            ))
+                })
                 .map(|_| ((), backdrop())),
             FADE.total(),
             FADE.total(),
@@ -672,27 +874,82 @@ impl Shell {
             // Desktop's Repository settings save from the footer; the port's Remote and Git
             // config tabs act through their own buttons.
             Overlay::Remotes => {
+                if self.settings_tab == super::repository_settings::SettingsTab::GitConfig {
+                    return action(
+                        "save-repository-author",
+                        "Save",
+                        self.author_change(cx).is_some(),
+                        |this, window, cx| {
+                            if let Some((action, detail)) = this.author_change(cx) {
+                                this.confirm_local(action, detail, window, cx);
+                            }
+                        },
+                    );
+                }
+                if self.settings_tab == super::repository_settings::SettingsTab::Remote {
+                    let enabled =
+                        self.dialog
+                            .origin_draft
+                            .as_ref()
+                            .is_some_and(|(original, input, _)| {
+                                let next = input.read(cx).value();
+                                !next.trim().is_empty() && next.trim() != original
+                            });
+                    return action("save-origin", "Save", enabled, |this, window, cx| {
+                        this.review_origin(window, cx)
+                    });
+                }
                 if self.settings_tab != super::repository_settings::SettingsTab::IgnoredFiles {
                     return None;
                 }
                 action(
                     "save-ignore-file",
-                    "Save",
+                    if matches!(self.ignore.original, Some(Ok(Some(_))))
+                        && self.ignore.editor.read(cx).value().is_empty()
+                    {
+                        "Remove .gitignore"
+                    } else {
+                        "Save"
+                    },
                     self.ignore_file_savable(),
                     |this, window, cx| this.save_ignore_file(window, cx),
                 )
             }
             // Desktop's Options keep what changed only on Save.
-            Overlay::Preferences => action("save-preferences", "Save", true, |this, window, cx| {
-                if !this.keep_integrations(cx) {
-                    this.section = Section::Integrations;
-                    cx.notify();
-                    return;
+            Overlay::HistoryDestination => match self.dialog.history_destination.as_ref() {
+                Some(super::operations::HistoryDestination::CherryPick { .. }) => action(
+                    "submit-cherry-pick",
+                    "Cherry-pick",
+                    (self.dialog.cherry_choice.is_some() || self.dialog.cherry_parent.is_some())
+                        && (!self.dialog.cherry_new || filled(&self.search)),
+                    |this, window, cx| this.apply_history_destination(window, cx),
+                ),
+                Some(super::operations::HistoryDestination::Reorder { .. }) => {
+                    action("submit-reorder", "Reorder", true, |this, window, cx| {
+                        this.apply_history_destination(window, cx)
+                    })
                 }
-                this.saved_preferences = None;
-                this.queue_save(window, cx);
-                this.dismiss(window, cx);
-            }),
+                _ => None,
+            },
+            Overlay::OpenWith => action(
+                "launch-once",
+                "Open",
+                self.dialog_repository().is_some(),
+                |this, window, cx| this.launch_once(window, cx),
+            ),
+            Overlay::Preferences => action(
+                "save-preferences",
+                "Save",
+                self.local_task.is_none(),
+                |this, window, cx| {
+                    if !this.keep_integrations(cx) {
+                        this.section = Section::Integrations;
+                        cx.notify();
+                        return;
+                    }
+                    this.save_git_options(window, cx);
+                },
+            ),
             Overlay::MergeBranches | Overlay::SquashBranches | Overlay::RebaseBranches => action(
                 "confirm-merge-branch",
                 match overlay {
@@ -729,7 +986,7 @@ impl Shell {
                 !self.registration_edit
                     && match overlay {
                         Overlay::ForgetMissing => self.missing_registration().is_some(),
-                        _ => self.active.and_then(|id| self.registration(id)).is_some(),
+                        _ => self.dialog_repository().is_some(),
                     },
                 |this, window, cx| this.forget_missing(window, cx),
             ),
@@ -738,6 +995,35 @@ impl Shell {
                 "Save",
                 !self.registration_edit,
                 |this, window, cx| this.save_repository_alias(window, cx),
+            ),
+            Overlay::CreateTag | Overlay::CreateBranch | Overlay::RenameBranch => action(
+                "submit-reference",
+                match overlay {
+                    Overlay::CreateTag => "Create tag",
+                    Overlay::CreateBranch => "Create branch",
+                    _ => "Rename branch",
+                },
+                self.activity().idle()
+                    && filled(&self.search)
+                    && self.reference_error(cx).is_none(),
+                |shell, window, cx| shell.submit_reference(window, cx),
+            ),
+            Overlay::AddLocal => action(
+                "add-local-confirm",
+                "Add repository",
+                filled(&self.search) && self.folder_prompt.is_none(),
+                |shell, window, cx| {
+                    let path = std::path::PathBuf::from(
+                        shell.search.read(cx).value().trim().trim_matches('"'),
+                    );
+                    if !path.is_absolute() {
+                        shell.notice =
+                            Some("Enter an absolute path to a local Git repository.".into());
+                        cx.notify();
+                        return;
+                    }
+                    shell.open_folder(RepositoryFolder::Dropped(path), window, cx);
+                },
             ),
             Overlay::CreateLocal => action(
                 "initialize-local",
@@ -754,14 +1040,28 @@ impl Shell {
                     && filled(&self.local_optional),
                 |this, window, cx| this.clone_local(window, cx),
             ),
+            Overlay::MoveWorktree | Overlay::RemoveWorktree => action(
+                "apply-worktree-edit",
+                if overlay == Overlay::RemoveWorktree {
+                    "Delete worktree"
+                } else if self.dialog.rename_worktree {
+                    "Rename worktree"
+                } else {
+                    "Move worktree"
+                },
+                self.activity().idle()
+                    && self.dialog.worktree_choice.is_some()
+                    && (overlay == Overlay::RemoveWorktree || filled(&self.search)),
+                |this, window, cx| this.edit_linked_worktree(window, cx),
+            ),
             Overlay::CreateWorktree => action(
                 "create-linked-worktree",
                 "Create linked worktree",
                 filled(&self.search)
-                    && filled(&self.local_optional)
+                    && (self.dialog.existing_branch.is_some() || filled(&self.local_optional))
                     && self.activity().idle()
                     && self
-                        .inspection()
+                        .dialog_inspection()
                         .is_some_and(|inspection| inspection.status.head.is_some()),
                 |this, window, cx| this.create_linked_worktree(window, cx),
             ),
@@ -812,6 +1112,38 @@ impl Shell {
         }
     }
 
+    fn cancel_is_default(&self, overlay: Overlay) -> bool {
+        matches!(
+            overlay,
+            Overlay::ForgetLocal | Overlay::ForgetMissing | Overlay::RemoveWorktree
+        ) || overlay == Overlay::ConfirmLocal
+            && self
+                .dialog
+                .local_confirmation
+                .as_ref()
+                .is_some_and(|(_, request, _)| {
+                    matches!(
+                        request.action,
+                        LocalAction::DeleteTag(_)
+                            | LocalAction::ResumeOperation(desktop_core::OperationStepReview {
+                                step: desktop_core::OperationStep::Abort,
+                                ..
+                            })
+                            | LocalAction::ChangeRemoteRef(desktop_core::RemoteRefReview {
+                                edit: desktop_core::RemoteRefEdit::DeleteBranch(_),
+                                ..
+                            })
+                            | LocalAction::Stash { .. }
+                            | LocalAction::DropStash(_)
+                            | LocalAction::DeleteBranch(_)
+                            | LocalAction::DeleteCurrentBranch { .. }
+                            | LocalAction::Detach(_)
+                            | LocalAction::DiscardLines(_)
+                            | LocalAction::DiscardFiles { .. }
+                    )
+                })
+    }
+
     fn dialog_primary(
         &self,
         overlay: Overlay,
@@ -820,6 +1152,21 @@ impl Shell {
     ) -> Option<gpui::AnyElement> {
         let action = self.dialog_action(overlay, cx)?;
         let run = action.run;
+        if self.cancel_is_default(overlay) {
+            return Some(
+                button(
+                    action.id,
+                    action.label,
+                    action.enabled,
+                    colors,
+                    cx.listener(move |this, _, window, cx| run(this, window, cx)),
+                )
+                .flex_none()
+                .min_w(px(DIALOG_BUTTON_MIN_WIDTH))
+                .justify_center()
+                .into_any_element(),
+            );
+        }
         Some(
             crate::controls::primary_button(
                 action.id,
@@ -840,6 +1187,10 @@ impl Shell {
         let Some(overlay) = self.overlay else {
             return;
         };
+        if self.cancel_is_default(overlay) {
+            self.dismiss(window, cx);
+            return;
+        }
         if let Some(action) = self.dialog_action(overlay, cx)
             && action.enabled
         {
@@ -899,7 +1250,10 @@ impl Shell {
                                         .text_color(colors.text)
                                         .child(text!(format!(
                                             "{}.",
-                                            registration.path.to_string_lossy()
+                                            registration
+                                                .path
+                                                .to_string_lossy()
+                                                .trim_start_matches(r"\\?\")
                                         ))),
                                 )
                             })
@@ -935,13 +1289,15 @@ impl Shell {
                             }
                         }),
                     ))
-                    .child(button(
-                        "reclone-missing",
-                        "Clone again",
-                        enabled,
-                        colors,
-                        cx.listener(|this, _, window, cx| this.open_reclone(window, cx)),
-                    ))
+                    .when(self.reclone_source().is_some(), |row| {
+                        row.child(button(
+                            "reclone-missing",
+                            "Clone again",
+                            enabled,
+                            colors,
+                            cx.listener(|this, _, window, cx| this.open_reclone(window, cx)),
+                        ))
+                    })
                     .when(
                         self.missing_registration()
                             .is_some_and(Registration::can_open_main),
@@ -1089,6 +1445,17 @@ impl Shell {
                                 }),
                             )
                             .aria_description(description.clone())
+                            .on_key_down(cx.listener(
+                                move |this, event: &gpui::KeyDownEvent, window, cx| {
+                                    if super::inspection::wants_row_menu(event) {
+                                        this.dialog.repository_menu =
+                                            Some((row_id, gpui::point(px(80.), px(160.))));
+                                        window.focus(&this.pointer_menu_focus, cx);
+                                        cx.stop_propagation();
+                                        cx.notify();
+                                    }
+                                },
+                            ))
                             .on_mouse_down(
                                 MouseButton::Right,
                                 cx.listener(
@@ -1318,7 +1685,9 @@ impl Shell {
                     switchable || current || checkout_tracking,
                     colors,
                     cx.listener(move |this, _, window, cx| {
-                        if checkout_tracking {
+                        if current {
+                            this.dismiss(window, cx);
+                        } else if checkout_tracking {
                             this.preview_tracking_checkout(target.clone(), window, cx);
                         } else {
                             this.preview_switch(target.clone(), dirty, window, cx);
@@ -1365,6 +1734,7 @@ impl Shell {
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                            this.dialog.toolbar_branch_menu = false;
                             this.dialog.expanded_reference = Some(menu_name.clone());
                             this.reference_menu_at = Some(event.position);
                             cx.stop_propagation();
@@ -1382,40 +1752,7 @@ impl Shell {
                             cx.notify();
                         }
                     }));
-                let renaming = self
-                    .dialog
-                    .branch_rename
-                    .as_ref()
-                    .filter(|(renamed, _, _)| renamed.name == reference.name);
-                if let Some((_, field, _)) = renaming {
-                    // Desktop's rename: the row turns into a name field; Enter renames and
-                    // Escape keeps the old name.
-                    list = list.child(
-                        div()
-                            .id(("rename-reference", index))
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .px(px(10.))
-                            .py_1()
-                            .child(octicon(icon, colors.muted))
-                            .child(
-                                div().flex_1().min_w_0().child(
-                                    crate::controls::text_input(field, colors)
-                                        .aria_label(format!("New name for {label}")),
-                                ),
-                            )
-                            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
-                                if event.keystroke.key == "escape" {
-                                    this.dialog.branch_rename = None;
-                                    cx.stop_propagation();
-                                    cx.notify();
-                                }
-                            })),
-                    );
-                } else {
-                    list = list.child(row);
-                }
+                list = list.child(row);
                 if expanded {
                     let close = cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
                         this.dialog.expanded_reference = None;
@@ -1449,7 +1786,16 @@ impl Shell {
                     let rename_target = reference.clone();
                     let delete_target = reference.clone();
                     let local = local_branch.is_some() && inspection.operation.is_none();
-                    let deletable = local && !current && checkout.is_none();
+                    let deletable = local
+                        && if current {
+                            self.update_target().is_some_and(|r| {
+                                r.name.starts_with("refs/heads/")
+                                    && r.name != reference.name
+                                    && r.worktree.is_none()
+                            }) && inspection.status.changes.is_empty()
+                        } else {
+                            checkout.is_none()
+                        };
                     let mut menu = div()
                         .id(("reference-action-strip", index))
                         .role(Role::Menu)
@@ -1472,6 +1818,17 @@ impl Shell {
                                 cx.notify();
                             }
                         }))
+                        .when(local || remote_branch, |menu| {
+                            menu.child(item(
+                                ("rename-branch", index),
+                                "Rename…",
+                                local && (current || checkout.is_none()),
+                                false,
+                                Box::new(move |this, window, cx| {
+                                    this.rename_reference(rename_target.clone(), window, cx)
+                                }),
+                            ))
+                        })
                         .child(item(
                             ("copy-reference-name", index),
                             if publishable {
@@ -1487,25 +1844,32 @@ impl Shell {
                                 ))
                             }),
                         ));
+                    if (local || remote_branch) && !(current && self.dialog.toolbar_branch_menu) {
+                        let worktree_ref = reference.clone();
+                        menu = menu.child(item(
+                            ("worktree-at-ref", index),
+                            "Checkout in new worktree…",
+                            switchable || remote_branch,
+                            false,
+                            Box::new(move |this, window, cx| {
+                                this.worktree_at_branch(worktree_ref.clone(), window, cx)
+                            }),
+                        ));
+                    }
                     if local {
                         let delete_label = label.clone();
                         menu = menu
                             .child(menu_separator(colors))
-                            .child(item(
-                                ("rename-branch", index),
-                                "Rename…",
-                                checkout.is_none() || current,
-                                false,
-                                Box::new(move |this, window, cx| {
-                                    this.start_branch_rename(rename_target.clone(), window, cx)
-                                }),
-                            ))
                             .child(item(
                                 ("delete-branch", index),
                                 "Delete…",
                                 deletable,
                                 true,
                                 Box::new(move |this, window, cx| {
+                                    if current {
+                                        this.dismiss(window,cx);this.run_branch(super::branch_commands::BranchCommand::Delete,window,cx);
+                                        return;
+                                    }
                                     this.confirm_local(
                                         LocalAction::DeleteBranch(delete_target.clone()),
                                         format!(
@@ -1615,9 +1979,23 @@ impl Shell {
                     None,
                     colors,
                 ));
+                if overlay == Overlay::Branches && !query.trim().is_empty() {
+                    list = list.child(button(
+                        "create-filtered-branch",
+                        format!(
+                            "Create new branch ‘{}’",
+                            self.search.read(cx).value().trim()
+                        ),
+                        inspection.status.head.is_some() && inspection.operation.is_none(),
+                        colors,
+                        cx.listener(|this, _, window, cx| {
+                            this.open_reference_dialog(Overlay::CreateBranch, None, window, cx)
+                        }),
+                    ));
+                }
             }
         }
-        let foldout = !comparing;
+        let foldout = !merging;
         let footer = |id: &'static str| {
             div()
                 .id(id)
@@ -1658,6 +2036,20 @@ impl Shell {
                                 }),
                         ),
                     )
+                    .when(!query.is_empty(), |row| {
+                        row.child(crate::controls::link_button(
+                            "clear-picker-filter",
+                            "Clear",
+                            true,
+                            colors,
+                            cx.listener(|this, _, window, cx| {
+                                this.search
+                                    .update(cx, |input, cx| input.set_value("", window, cx));
+                                window.focus(&this.search.focus_handle(cx), cx);
+                                cx.notify();
+                            }),
+                        ))
+                    })
                     .when(repositories, |row| {
                         row.child(self.add_repository_button(colors, cx))
                     })
@@ -1670,7 +2062,12 @@ impl Shell {
                                 self.activity().idle(),
                                 colors,
                                 cx.listener(|this, _, window, cx| {
-                                    this.open_local_tools(window, cx)
+                                    this.open_reference_dialog(
+                                        Overlay::CreateBranch,
+                                        None,
+                                        window,
+                                        cx,
+                                    )
                                 }),
                             ))
                         },
@@ -1792,6 +2189,7 @@ impl Shell {
                 setting.section == self.section
                     && setting.visible_on(cfg!(target_os = "macos"))
                     && setting.section != Section::Integrations
+                    && (setting.section != Section::Git || self.git_author_tab())
             })
             .map(|key| (key, {
                 let setting = key.setting();
@@ -1821,6 +2219,8 @@ impl Shell {
                         ))
                         .child(
                             div()
+                                .id(id("-label"))
+                                .when(available, |label| label.cursor_pointer().on_click(set(Value::Toggle(!on))))
                                 .text_color(if available { colors.text } else { colors.muted })
                                 .child(gpui::Text::new_inaccessible(setting.label.into())),
                         )
@@ -1970,6 +2370,10 @@ impl Shell {
         let mut pending_date = None;
         for (key, element) in settings {
             match key {
+                Key::BackgroundFetch => grouped.push(preference_group_heading(
+                    "background-heading",
+                    "Background updates",
+                )),
                 Key::DateFormat => {
                     grouped.push(preference_group_heading("formatting-heading", "Formatting"));
                     pending_date = Some(element);
@@ -1981,8 +2385,8 @@ impl Shell {
                             div()
                                 .flex()
                                 .gap_4()
-                                .child(div().flex_1().min_w_0().child(date))
-                                .child(div().flex_1().min_w_0().child(element))
+                                .child(div().w(px(211.)).min_w_0().child(date))
+                                .child(div().w(px(147.)).min_w_0().child(element))
                                 .into_any_element(),
                         );
                         continue;
@@ -2013,6 +2417,7 @@ impl Shell {
         };
         let content = div()
             .id("preference-content")
+            .min_h_0().scroll_y()
             .flex_1()
             .min_w_0()
             .flex()
@@ -2025,13 +2430,14 @@ impl Shell {
                     .justify_between()
                     .gap_2()
                     .child(heading(self.section.label()))
-                    .child(crate::controls::link_button(
+                    .when(!matches!(self.section,Section::Accounts), |header|header.child(crate::controls::link_button(
                         "reset-section",
                         "Reset this section",
                         true,
                         colors,
                         cx.listener(|this, _, window, cx| {
                             this.settings.reset(this.section);
+                            if this.section==Section::Git{this.settings.hooks=Default::default();}
                             this.update_kit_theme(window, cx);
                             if this.section == Section::Advanced {
                                 this.configure_spelling(cx);
@@ -2042,7 +2448,7 @@ impl Shell {
                             this.queue_save(window, cx);
                             cx.notify();
                         }),
-                    )),
+                    ))),
             )
             .when(self.section == Section::Copilot, |panel| {
                 panel.child(self.copilot_settings_actions(colors, cx))
@@ -2053,11 +2459,7 @@ impl Shell {
             .when(self.section == Section::Git, |panel| {
                 panel.child(self.git_preferences(colors, cx))
             })
-            .when(self.section == Section::Notifications, |panel| {
-                panel.child(muted(
-                    "Desktop Native shows a notification when checks on a pull request for the current branch finish. It follows the operating system's notification settings.",
-                ))
-            })
+
             .when(self.section == Section::Prompts, |panel| {
                 panel.child(preference_group_heading(
                     "show-confirm-dialog-heading",
@@ -2065,6 +2467,23 @@ impl Shell {
                 ))
             })
             .children(settings)
+            .when(self.section == Section::Notifications, |panel| {
+                panel.child(muted("Allows notifications when checks finish on a watched pull request. Enable notifications for Desktop Native in Windows as well."))
+                    .when(cfg!(windows), |panel| panel.child(crate::controls::link_button(
+                        "notification-settings","Notification Settings",true,colors,
+                        cx.listener(|_,_,_,cx| cx.open_url("ms-settings:notifications")),
+                    )))
+            })
+            .when(self.section == Section::Advanced, |panel| panel
+                .child(muted("When enabled in Repository settings, Desktop Native fetches the active repository every five minutes while idle. Status icons show local and remote changes."))
+                .child(preference_group_heading("usage-heading","Usage"))
+                .child(muted("Desktop Native does not send usage statistics to GitHub."))
+                .child(preference_group_heading("network-heading","Network and credentials"))
+                .child(muted("Manage remote addresses, SSH trust and credential helpers for the current repository."))
+                .child(crate::controls::link_button("network-settings","Repository settings…",self.inspection().is_some(),colors,cx.listener(|this,_,window,cx|this.open_remotes(window,cx)))))
+            .when(self.section == Section::Accessibility, |panel| panel.child(muted(
+                "Underline links makes links in text easier to identify. Diff check marks appear beside line numbers for lines and groups included in the commit."
+            )))
             .when(self.section == Section::Copilot, |panel| {
                 let account = self.copilot_conflict_account();
                 let enabled = match account {
@@ -2126,15 +2545,20 @@ impl Shell {
             });
         div()
             .flex()
-            .gap_4()
-            .min_h(px(440.))
+            .gap(px(20.))
+            .flex_1()
+            .min_h_0()
             .child(
                 div()
                     .id("preference-sections")
+                    .border_r_1()
+                    .border_color(colors.border)
+                    .pr(px(20.))
+                    .scroll_y()
                     .role(Role::TabList)
                     .aria_label("Preference sections")
                     .flex_none()
-                    .w(px(150.))
+                    .w(px(171.))
                     .flex()
                     .flex_col()
                     .gap_1()
@@ -2250,8 +2674,20 @@ impl Shell {
         colors: Palette,
         cx: &Context<Self>,
     ) -> impl IntoElement {
+        let available = !self.unavailable_repositories.contains(&id);
+        let page = self.services.github.as_ref().and_then(|service| {
+            let repository = if active {
+                self.github_repository.clone()
+            } else {
+                let origin = self.repository_summaries.get(&id)?.origin.as_deref()?;
+                Some(service.identify_remote("origin", origin)?.repository)
+            }?;
+            service.page(&repository, desktop_core::GitHubPage::Repository)
+        });
+        let reviewed_path = path.clone();
         let item =
             |item_id: (&'static str, usize), label: &str, enabled: bool, action: ShellAction| {
+                let reviewed_path = reviewed_path.clone();
                 crate::controls::menu_item(
                     item_id,
                     label,
@@ -2259,7 +2695,22 @@ impl Shell {
                     colors,
                     cx.listener(move |this, _, window, cx| {
                         this.dialog.repository_menu = None;
+                        let Some(target) = this
+                            .registration(id)
+                            .filter(|r| r.path == reviewed_path)
+                            .cloned()
+                        else {
+                            return;
+                        };
+                        this.dialog.target_task.take();
+                        this.dialog.target_inspection = None;
+                        this.dialog.repository_target = Some(target);
                         action(this, window, cx);
+                        if this.overlay == Some(Overlay::Repositories)
+                            && this.dialog.target_task.is_none()
+                        {
+                            this.dialog.repository_target = None;
+                        }
                         cx.notify();
                     }),
                 )
@@ -2269,6 +2720,10 @@ impl Shell {
             let text = path.to_string_lossy();
             text.strip_prefix(r"\\?\").unwrap_or(&text).to_owned()
         };
+        let actual_name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| name.clone());
         let reveal = path.clone();
         let editor = self.editor().is_some();
         let menu = div()
@@ -2299,9 +2754,39 @@ impl Shell {
             }))
             .child(item(
                 ("repository-alias", index),
-                "Change alias…",
-                active,
-                Box::new(|this, window, cx| this.run(Command::RenameRepository, window, cx)),
+                if self.registration(id).is_some_and(|r| r.alias.is_some()) {
+                    "Change alias…"
+                } else {
+                    "Create alias…"
+                },
+                !self.registration_edit,
+                Box::new(|this, window, cx| this.open(Overlay::RepositoryAlias, window, cx)),
+            ))
+            .child(item(
+                ("new-row-worktree", index),
+                "New worktree…",
+                available,
+                Box::new(|this, window, cx| {
+                    this.open_row_dialog(Overlay::CreateWorktree, window, cx)
+                }),
+            ))
+            .child(item(
+                ("row-worktrees", index),
+                "Show worktrees",
+                available,
+                Box::new(move |this, window, cx| {
+                    this.dismiss(window, cx);
+                    if this.active != Some(id) {
+                        this.load(id, window, cx);
+                    }
+                    this.open_worktrees(window, cx);
+                }),
+            ))
+            .child(item(
+                ("row-settings", index),
+                "Repository settings…",
+                available,
+                Box::new(|this, window, cx| this.open_row_dialog(Overlay::Remotes, window, cx)),
             ))
             .child(menu_separator(colors))
             .child(item(
@@ -2309,7 +2794,7 @@ impl Shell {
                 "Copy repo name",
                 true,
                 Box::new(move |_, _, cx| {
-                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(name.clone()))
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(actual_name.clone()))
                 }),
             ))
             .child(item(
@@ -2324,20 +2809,25 @@ impl Shell {
             .child(item(
                 ("repository-github", index),
                 "View on GitHub",
-                active && self.github_page_available(),
-                Box::new(|this, window, cx| {
+                available && page.is_some(),
+                Box::new(move |this, window, cx| {
                     this.dismiss(window, cx);
-                    this.view_on_github(cx)
+                    if let Some(url) = &page {
+                        cx.open_url(url);
+                    }
                 }),
             ))
             .when(self.terminal_available(), |menu| {
                 menu.child(item(
                     ("repository-terminal", index),
                     &self.terminal_label(),
-                    active,
+                    available,
                     Box::new(|this, window, cx| {
-                        this.dismiss(window, cx);
-                        this.open_in_terminal(window, cx)
+                        this.launch_external_tool(
+                            desktop_core::ToolLaunch::Terminal(this.terminal()),
+                            window,
+                            cx,
+                        )
                     }),
                 ))
             })
@@ -2350,24 +2840,21 @@ impl Shell {
                 } else {
                     "Show in your File Manager"
                 },
-                true,
+                !self.unavailable_repositories.contains(&id),
                 Box::new(move |_, _, cx| cx.reveal_path(&reveal)),
             ))
             .child(item(
                 ("repository-editor", index),
                 &self.editor_label(),
-                active && editor,
-                Box::new(|this, window, cx| {
-                    this.dismiss(window, cx);
-                    this.open_in_editor(window, cx)
-                }),
+                available && editor,
+                Box::new(|this, window, cx| this.launch_editor(None, window, cx)),
             ))
             .child(menu_separator(colors))
             .child(
                 item(
                     ("repository-remove", index),
                     "Remove…",
-                    active,
+                    !self.registration_edit,
                     Box::new(|this, window, cx| this.open(Overlay::ForgetLocal, window, cx)),
                 )
                 .text_color(colors.alert),
@@ -2379,50 +2866,6 @@ impl Shell {
                 .child(menu),
         )
         .with_priority(1)
-    }
-
-    /// Turns a local branch row into Desktop's in-place rename field.
-    fn start_branch_rename(
-        &mut self,
-        reference: desktop_core::Reference,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(current) = reference
-            .name
-            .strip_prefix("refs/heads/")
-            .map(str::to_owned)
-        else {
-            return;
-        };
-        let field = cx.new(|cx| InputState::new(window, cx).default_value(current));
-        field.update(cx, |field, cx| field.focus(window, cx));
-        let target = reference.clone();
-        let subscription = cx.subscribe_in(
-            &field,
-            window,
-            move |this, field, event: &InputEvent, window, cx| {
-                if let InputEvent::PressEnter { .. } = event {
-                    let name = field.read(cx).value().trim().to_owned();
-                    let previous = target.name.trim_start_matches("refs/heads/").to_owned();
-                    this.dialog.branch_rename = None;
-                    if !name.is_empty() && name != previous {
-                        this.confirm_local(
-                            LocalAction::RenameBranch {
-                                branch: target.clone(),
-                                name: name.clone(),
-                            },
-                            format!("Rename {previous} to {name}."),
-                            window,
-                            cx,
-                        );
-                    }
-                    cx.notify();
-                }
-            },
-        );
-        self.dialog.branch_rename = Some((reference, field, subscription));
-        cx.notify();
     }
 
     /// Whether the branch foldout offers Desktop's Pull requests tab: not for a repository
@@ -2842,6 +3285,19 @@ impl Render for Shell {
         div()
             .id("desktop-shell")
             .key_context("DesktopNative")
+            .on_modifiers_changed(cx.listener(|this,event:&gpui::ModifiersChangedEvent,window,cx|{
+                let modifiers=event.modifiers;
+                if this.menu_focus.alt_pending && !modifiers.modified(){
+                    this.menu_focus.alt_pending=false;
+                    if this.overlay==Some(Overlay::Menu) { this.dismiss(window,cx); }
+                    else if this.overlay.is_none() && this.settings.onboarding==Onboarding::Ready {
+                        this.open_menu_section(app_menu::MenuSection::File,window,cx);
+                    }
+                }else{
+                    this.menu_focus.alt_pending=modifiers.alt && !modifiers.control && !modifiers.shift && !modifiers.platform;
+                }
+            }))
+            .capture_key_down(cx.listener(|this,_:&gpui::KeyDownEvent,_,_|this.menu_focus.alt_pending=false))
             .track_focus(&self.root_focus)
             .size_full()
             .relative()
@@ -2855,7 +3311,9 @@ impl Render for Shell {
             .on_action(cx.listener(|_, _: &NextFocus, window, cx| window.focus_next(cx)))
             .on_action(cx.listener(|_, _: &PreviousFocus, window, cx| window.focus_prev(cx)))
             .on_action(cx.listener(|this, _: &CancelOverlay, window, cx| {
-                if this.dialog.expanded_reference.is_some() {
+                if this.dialog.template_menu.take().is_some() {
+                    cx.notify();
+                } else if this.dialog.expanded_reference.is_some() {
                     // Escape closes an open branch context menu before its picker.
                     this.dialog.expanded_reference = None;
                     cx.notify();
@@ -2921,6 +3379,47 @@ impl Render for Shell {
             .on_action(
                 cx.listener(|this, _: &ShowGraph, window, cx| this.run(Command::Graph, window, cx)),
             )
+            .on_action(cx.listener(|this, _: &WorktreesList, window, cx| {
+                this.extra_action("WorktreesList", window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &GoSummary, window, cx| {
+                this.extra_action("GoSummary", window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ShowStashes, window, cx| {
+                this.extra_action("ShowStashes", window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ToggleFileFilter, window, cx| {
+                this.extra_action("ToggleFileFilter", window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &FullScreen, window, cx| {
+                this.extra_action("FullScreen", window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ResetScale, window, cx| {
+                this.extra_action("ResetScale", window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &LargerScale, window, cx| {
+                this.extra_action("LargerScale", window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &SmallerScale, window, cx| {
+                this.extra_action("SmallerScale", window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ExpandPane, window, cx| {
+                this.extra_action("ExpandPane", window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ContractPane, window, cx| {
+                this.extra_action("ContractPane", window, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &NewTree, window, cx| {
+                    this.extra_action("NewTree", window, cx)
+                }),
+            )
+            .on_action(cx.listener(|this, _: &NewIssue, window, cx| {
+                this.extra_action("NewIssue", window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &RemoveRepo, window, cx| {
+                this.extra_action("RemoveRepo", window, cx)
+            }))
             .on_action(cx.listener(|this, _: &FindDiff, window, cx| {
                 this.show_diff_find(window, cx);
             }))
@@ -2951,6 +3450,7 @@ impl Render for Shell {
             .on_action(cx.listener(|this, _: &ShowInFileManager, window, cx| {
                 this.show_in_file_manager(window, cx)
             }))
+            .on_action(cx.listener(|this, _: &OpenWith, window, cx| this.open_with(window, cx)))
             .on_action(
                 cx.listener(|this, _: &OpenInEditor, window, cx| this.open_in_editor(window, cx)),
             )
@@ -2959,6 +3459,48 @@ impl Render for Shell {
                     this.open_in_terminal(window, cx)
                 }),
             )
+            .on_action(cx.listener(|this, _: &BranchNew, window, cx| {
+                this.run_branch(BranchCommand::New, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &BranchRename, window, cx| {
+                this.run_branch(BranchCommand::Rename, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &BranchDelete, window, cx| {
+                this.run_branch(BranchCommand::Delete, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &BranchDiscard, window, cx| {
+                this.run_branch(BranchCommand::Discard, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &BranchStash, window, cx| {
+                this.run_branch(BranchCommand::Stash, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &BranchUpdate, window, cx| {
+                this.run_branch(BranchCommand::Update, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &BranchCompare, window, cx| {
+                this.run_branch(BranchCommand::Compare, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &BranchMerge, window, cx| {
+                this.run_branch(BranchCommand::Merge, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &BranchSquash, window, cx| {
+                this.run_branch(BranchCommand::Squash, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &BranchRebase, window, cx| {
+                this.run_branch(BranchCommand::Rebase, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &BranchCompareWeb, window, cx| {
+                this.run_branch(BranchCommand::CompareWeb, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &BranchViewWeb, window, cx| {
+                this.run_branch(BranchCommand::ViewWeb, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &BranchPreview, window, cx| {
+                this.run_branch(BranchCommand::Preview, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &BranchCreatePull, window, cx| {
+                this.run_branch(BranchCommand::CreatePull, window, cx)
+            }))
             .on_action(cx.listener(|this, _: &ViewOnGitHub, _, cx| this.view_on_github(cx)))
             .on_mouse_move(
                 cx.listener(|this, event: &gpui::MouseMoveEvent, window, cx| {
@@ -3078,6 +3620,16 @@ impl Render for Shell {
                                 self.sidebar() as f32,
                             ),
                             (
+                                "current-worktree",
+                                Octicon::REPO,
+                                "Current worktree",
+                                repository,
+                                repository,
+                                Command::Repositories,
+                                Overlay::Worktrees,
+                                165.,
+                            ),
+                            (
                                 "current-branch",
                                 Octicon::GIT_BRANCH,
                                 "Current branch",
@@ -3088,8 +3640,17 @@ impl Render for Shell {
                                 BRANCH_WIDTH,
                             ),
                         ]
+                        .into_iter()
+                        .filter(|entry| {
+                            (entry.6 == Overlay::Repositories || self.missing_registration().is_none()) && (entry.6 != Overlay::Worktrees || self.worktree_label().is_some())
+                        })
                         .map(
                             |(id, icon, title, value, label, command, overlay, width)| {
+                                let worktree = (overlay == Overlay::Worktrees)
+                                    .then(|| self.worktree_label())
+                                    .flatten();
+                                let value = worktree.as_deref().unwrap_or(value);
+                                let label = worktree.as_deref().unwrap_or(label);
                                 let expanded = self.overlay == Some(overlay);
                                 // Desktop names the branch being checked out.
                                 let switching = match self.running_work() {
@@ -3114,7 +3675,11 @@ impl Render for Shell {
                                     switching.map(|_| 0.),
                                     colors,
                                     cx.listener(move |this, _, window, cx| {
-                                        this.run(command, window, cx)
+                                        if overlay == Overlay::Worktrees {
+                                            this.open_worktrees(window, cx);
+                                        } else {
+                                            this.run(command, window, cx);
+                                        }
                                     }),
                                 )
                                 .aria_label(label.to_owned())
@@ -3124,7 +3689,33 @@ impl Render for Shell {
                                 // button gives way, clipping its text and arrow down to
                                 // its icon in narrow windows.
                                 .when(overlay == Overlay::Repositories, |button| {
-                                    button.flex_none()
+                                    button.flex_none().on_mouse_down(
+                                        MouseButton::Right,
+                                        cx.listener(
+                                            |this, event: &gpui::MouseDownEvent, window, cx| {
+                                                if let Some(id) = this.active
+                                                    && this.overlay.is_none()
+                                                {
+                                                    this.run(Command::Repositories, window, cx);
+                                                    this.dialog.repository_menu = Some((
+                                                        ("repository-choice", id.0 as usize),
+                                                        event.position,
+                                                    ));
+                                                    cx.notify();
+                                                }
+                                            },
+                                        ),
+                                    )
+                                })
+                                .when(overlay == Overlay::Branches, |button| {
+                                    button.on_mouse_down(MouseButton::Right, cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
+                                        if this.overlay.is_none() && let Some(branch) = this.inspection().and_then(|i| i.status.branch.clone()) {
+                                            this.open(Overlay::Branches, window, cx);
+                                            this.dialog.toolbar_branch_menu=true;this.dialog.expanded_reference = Some(format!("refs/heads/{branch}"));
+                                            this.reference_menu_at = Some(event.position);
+                                            cx.notify();
+                                        }
+                                    }))
                                 })
                                 .when(overlay != Overlay::Repositories, |button| {
                                     button.flex_shrink(1.).min_w(px(TOOLBAR_ICON_ONLY))
@@ -3144,7 +3735,7 @@ impl Render for Shell {
                             },
                         ),
                     )
-                    .child(self.repository_toolbar_actions(!has_overlay, colors, cx)),
+                    .when(self.missing_registration().is_none(),|bar|bar.child(self.repository_toolbar_actions(!has_overlay, colors, cx))),
             )
             .children(self.check_notice_view(colors, cx))
             .children(self.push_recovery_view(colors, cx))
@@ -3171,7 +3762,7 @@ impl Render for Shell {
             )
             .child(crate::controls::banner_transition(
                 "notice-transition",
-                self.shown_notice().cloned().map(|notice| {
+                self.shown_notice().filter(|_| self.clone_cancel.is_none()).cloned().map(|notice| {
                     let message = notice.clone();
                     let kind = crate::controls::AppBannerKind::of_notice(
                         &notice,
@@ -3211,51 +3802,6 @@ impl Render for Shell {
                                             token.cancel();
                                             shell.notice =
                                                 Some("Cancelling assisted commits…".into());
-                                            cx.notify();
-                                        }
-                                    }),
-                                ))
-                            })
-                            .when_some(
-                                self.clone_cancel
-                                    .as_ref()
-                                    .and_then(|token| token.transfer_progress()),
-                                |row, progress| {
-                                    row.child(
-                                        crate::controls::progress_bar(
-                                            "clone-progress",
-                                            remotes::clone_percent(progress),
-                                            colors,
-                                        )
-                                        .w(px(160.)),
-                                    )
-                                },
-                            )
-                            .when(
-                                self.clone_cancel
-                                    .as_ref()
-                                    .is_some_and(|token| token.transfer_progress().is_none()),
-                                |row| {
-                                    row.child(
-                                        crate::controls::indeterminate_progress_bar(
-                                            "clone-progress",
-                                            "Starting to clone",
-                                            colors,
-                                        )
-                                        .w(px(160.)),
-                                    )
-                                },
-                            )
-                            .when_some(self.clone_cancel.as_ref(), |row, token| {
-                                row.child(button(
-                                    "cancel-clone",
-                                    "Cancel clone",
-                                    !token.is_cancelled(),
-                                    colors,
-                                    cx.listener(|this, _, _, cx| {
-                                        if let Some(token) = &this.clone_cancel {
-                                            token.cancel();
-                                            this.notice = Some("Cancelling clone…".into());
                                             cx.notify();
                                         }
                                     }),
@@ -3310,9 +3856,9 @@ impl Render for Shell {
                     .flex()
                     .when(
                         self.settings.onboarding == Onboarding::Ready
-                            && self.inspection().is_none()
+                            && self.clone_cancel.is_none() && self.inspection().is_none()
                             // Desktop's get-started view fills the window.
-                            && !matches!(self.session.state(), SessionState::Empty),
+                            && !matches!(self.session.state(), SessionState::Empty | SessionState::Missing(_)),
                         |el| {
                             el.child(
                                 div()
@@ -3345,7 +3891,7 @@ impl Render for Shell {
                     && (self.sync_operation.is_some()
                         || matches!(self.running_work(), Some(RunningWork::ReviewingSync(_)))),
                 |shell| {
-                    // Keep transfer progress and Cancel clear in the toolbar.
+                    // Keep transfer progress visible in the toolbar.
                     shell.child(
                         div()
                             .debug_selector(|| "sync-backdrop".to_owned())
@@ -3401,6 +3947,18 @@ fn local_action_label(action: &desktop_core::LocalAction) -> Option<&'static str
                 "Merge branch"
             }
         }
+        LocalAction::DeleteTag(_) => "Delete tag",
+        LocalAction::DiscardLines(_) => "Discard selected lines",
+        LocalAction::Detach(_) => "Checkout commit",
+        LocalAction::DeleteBranch(_) | LocalAction::DeleteCurrentBranch { .. } => "Delete branch",
+        LocalAction::SwitchBranch { .. } | LocalAction::StashAndSwitch(_) => "Switch branch",
+        LocalAction::SetLocalAuthor { .. } => "Save repository identity",
+        LocalAction::SetSyncPreferences(_) => "Save sync settings",
+        LocalAction::DropStash(_) => "Discard stash",
+        LocalAction::ApplyStash(_) => "Restore stash",
+        LocalAction::UndoCommit => "Undo commit",
+        LocalAction::Stash { .. } => "Stash changes",
+        LocalAction::DiscardFiles { .. } => "Discard changes",
         LocalAction::Rebase { .. } => "Rebase branch",
         LocalAction::Reset(_) => "Reset branch",
         LocalAction::AcknowledgeOperation(_) => "Clear operation record",
@@ -3414,8 +3972,13 @@ fn local_action_label(action: &desktop_core::LocalAction) -> Option<&'static str
         },
         LocalAction::CherryPickTo { .. } => "Cherry-pick",
         // Desktop's undo warning continues; it has no separate confirmation otherwise.
-        LocalAction::UndoCommit => "Continue",
         LocalAction::EditRemote(review) => review.edit.label(),
+        LocalAction::ChangeRemoteRef(review) => match review.edit {
+            desktop_core::RemoteRefEdit::DeleteBranch(_) => "Delete remote branch",
+            desktop_core::RemoteRefEdit::PublishTag { .. } => "Publish tag",
+        },
+        LocalAction::CheckoutTracking(_) => "Check out branch",
+        LocalAction::StashFiles { .. } => "Stash selected files",
         _ => return None,
     })
 }

@@ -241,6 +241,18 @@ impl Git {
         base: &ObjectId,
         cancel: &CancelToken,
     ) -> Result<()> {
+        self.add_selected_worktree(worktree, target, branch, base, None, cancel)
+    }
+
+    pub fn add_selected_worktree(
+        &self,
+        worktree: &Worktree,
+        target: &std::path::Path,
+        branch: &str,
+        base: &ObjectId,
+        existing: Option<&desktop_core::Reference>,
+        cancel: &CancelToken,
+    ) -> Result<()> {
         if operation(worktree).is_some()
             || self
                 .status(worktree, cancel)
@@ -283,9 +295,42 @@ impl Git {
         {
             return Err("Enter a valid new branch name.".into());
         }
-        let mut args = arguments(&["worktree", "add", "--no-guess-remote", "-b", branch, "--"]);
+        let mut args = if let Some(reference) = existing {
+            let remote = reference
+                .name
+                .strip_prefix("refs/remotes/")
+                .and_then(|name| name.split_once('/'))
+                .map(|(_, name)| name);
+            if (reference.name.strip_prefix("refs/heads/") != Some(branch)
+                && remote != Some(branch))
+                || reference.symbolic_target.is_some()
+                || reference.worktree.is_some()
+                || !self
+                    .refs(worktree, cancel)
+                    .map_err(|error| error.to_string())?
+                    .contains(reference)
+            {
+                return Err("The selected branch moved or is checked out. Choose it again.".into());
+            }
+            if remote.is_some() {
+                arguments(&["worktree", "add", "--track", "-b", branch, "--"])
+            } else {
+                arguments(&["worktree", "add", "--no-guess-remote", "--"])
+            }
+        } else {
+            arguments(&["worktree", "add", "--no-guess-remote", "-b", branch, "--"])
+        };
         args.push(git_index_argument(target));
-        args.push(base.as_str().into());
+        args.push(
+            if let Some(remote) = existing.filter(|r| r.name.starts_with("refs/remotes/")) {
+                remote.name.as_str()
+            } else if existing.is_some() {
+                branch
+            } else {
+                base.as_str()
+            }
+            .into(),
+        );
         self.local_command(&worktree.root, &args, None, None, cancel).and_then(checked)
             .map_err(|message| format!("Git could not create the worktree. Inspect the destination before retrying. {message}"))?;
         let check = CancelToken::default();
@@ -296,7 +341,7 @@ impl Git {
             .status(&created, &check)
             .map_err(|error| error.to_string())?;
         if created.common_dir != worktree.common_dir
-            || status.head.as_ref() != Some(base)
+            || status.head.as_ref() != Some(existing.map_or(base, |reference| &reference.object))
             || status.branch.as_deref() != Some(branch)
         {
             return Err("Git created a worktree with an unexpected identity. Inspect the destination before retrying.".into());

@@ -51,6 +51,56 @@ impl IgnoreEditor {
 }
 
 impl Shell {
+    pub(super) fn dialog_inspection(&self) -> Option<&Arc<desktop_core::Inspection>> {
+        let target = self.dialog_repository()?;
+        if Some(target.id) == self.active {
+            self.inspection()
+        } else {
+            self.dialog.target_inspection.as_ref()
+        }
+    }
+
+    // Inspect a row independently. Loading it into the main session would also change
+    // the draft, filters, active worktree and next startup selection.
+    pub(super) fn open_row_dialog(
+        &mut self,
+        overlay: Overlay,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target) = self.dialog_repository().cloned() else {
+            return;
+        };
+        if Some(target.id) != self.active && self.dialog.target_inspection.is_none() {
+            let sessions = self.services.sessions.clone();
+            let worker = cx.background_spawn(async move {
+                let outcome = sessions.load(target.id, Some(&target), CancelToken::default());
+                (target, outcome)
+            });
+            self.dialog.target_task = Some(cx.spawn_in(window, async move |weak, cx| {
+                let (target, outcome) = worker.await;
+                let _ = weak.update_in(cx, |shell,window,cx|{
+                    if shell.overlay != Some(Overlay::Repositories) || shell.dialog_repository()!=Some(&target) {return;}
+                    shell.dialog.target_task.take();
+                    match outcome {
+                        desktop_core::SessionOutcome::Ready(snapshot) if snapshot.inspection.is_some()=>{
+                            shell.dialog.target_inspection = snapshot.inspection;
+                            shell.open_row_dialog(overlay,window,cx);
+                        }
+                        _ => {shell.notice=Some("Could not inspect the selected repository. Check its location and try again.".into());}
+                    }
+                    cx.notify();
+                });
+            }));
+            return;
+        }
+        if overlay == Overlay::Remotes {
+            self.open_remotes(window, cx)
+        } else {
+            self.new_worktree_dialog(window, cx)
+        }
+    }
+
     fn select_settings_tab(
         &mut self,
         tab: SettingsTab,
@@ -65,7 +115,7 @@ impl Shell {
     }
 
     fn read_ignore_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(registration) = self.active.and_then(|id| self.registration(id)).cloned() else {
+        let Some(registration) = self.dialog_repository().cloned() else {
             return;
         };
         let access = &self.services.repositories;
@@ -110,13 +160,14 @@ impl Shell {
         if self.ignore.task.is_some() {
             return;
         }
-        let Some(registration) = self.active.and_then(|id| self.registration(id)).cloned() else {
+        let Some(registration) = self.dialog_repository().cloned() else {
             return;
         };
         let access = &self.services.repositories;
         let service = access.service.clone();
         let text = self.ignore.editor.read(cx).value().to_string();
-        let saved = text.clone();
+        let original_exists = original.is_some();
+        let saved = (!text.is_empty()).then(|| text.clone());
         let cancel = CancelToken::default();
         let worker_cancel = cancel.clone();
         let task = cx.spawn_in(window, async move |weak, cx| {
@@ -135,8 +186,8 @@ impl Shell {
                 match result {
                     Ok(()) => {
                         // The saved text is the file now; later saves compare against it.
-                        shell.notice = Some("Saved .gitignore.".into());
-                        shell.ignore.original = Some(Ok(Some(saved)));
+                        shell.notice = Some(if saved.is_some(){"Saved .gitignore."}else if original_exists{"Removed .gitignore. A desktop-native-ignore recovery copy is in the Git directory."}else{"No ignore rules to save."}.into());
+                        shell.ignore.original = Some(Ok(saved));
                         if shell.overlay == Some(Overlay::Remotes) {
                             shell.dismiss(window, cx);
                         }
@@ -173,28 +224,14 @@ impl Shell {
                 crate::controls::vertical_tab(frame, selected, tab.icon(), tab.label(), colors)
             });
         let content = match self.settings_tab {
-            SettingsTab::Remote => self.remotes_view(colors, cx),
+            SettingsTab::Remote => self.origin_panel(colors, cx),
             SettingsTab::IgnoredFiles => self.ignored_files_view(colors),
-            SettingsTab::GitConfig => div()
-                .flex()
-                .flex_col()
-                .gap_3()
-                .child(text!(
-                    "Commits in this repository use the identity chosen for it: your global Git config, a local Git config, or a GitHub account."
-                ))
-                .child(div().flex().child(button(
-                    "settings-commit-identity",
-                    "Edit commit identity…",
-                    true,
-                    colors,
-                    cx.listener(|this, _, window, cx| this.open_commit_identity(window, cx)),
-                )))
-                .into_any_element(),
+            SettingsTab::GitConfig => self.author_panel(colors, cx),
         };
         div()
             .flex()
             .gap_4()
-            .min_h(px(360.))
+            .min_h(px(275.))
             .child(
                 div()
                     .id("repository-settings-tabs")
@@ -208,7 +245,18 @@ impl Shell {
                     .gap_1()
                     .children(tabs),
             )
-            .child(div().flex_1().min_w_0().child(content))
+            .child(
+                div()
+                    .id("settings-tab-content")
+                    .flex_1()
+                    .min_w_0()
+                    .max_h(px(420.))
+                    .overflow_y_scroll()
+                    .pl_4()
+                    .border_l_1()
+                    .border_color(colors.border)
+                    .child(content),
+            )
             .into_any_element()
     }
 
@@ -245,5 +293,136 @@ impl Shell {
                 .child(crate::controls::text_area(&self.ignore.editor, colors).aria_label(".gitignore rules")),
         };
         panel.into_any_element()
+    }
+}
+
+pub(super) struct AuthorDraft {
+    previous: [Option<String>; 2],
+    global: (String, String),
+    local: bool,
+    fields: [Entity<InputState>; 2],
+    _changes: [Subscription; 2],
+}
+
+impl AuthorDraft {
+    pub(super) fn new(
+        previous: [Option<String>; 2],
+        global: (String, String),
+        window: &mut Window,
+        cx: &mut Context<Shell>,
+    ) -> Self {
+        let fields = std::array::from_fn(|i| {
+            let initial = previous[i].clone().unwrap_or_else(|| {
+                if i == 0 {
+                    global.0.clone()
+                } else {
+                    global.1.clone()
+                }
+            });
+            cx.new(|cx| InputState::new(window, cx).default_value(initial))
+        });
+        let changes = fields
+            .each_ref()
+            .map(|field| cx.subscribe(field, |_, _, _: &InputEvent, cx| cx.notify()));
+        Self {
+            local: previous.iter().any(Option::is_some),
+            previous,
+            global,
+            fields,
+            _changes: changes,
+        }
+    }
+}
+
+impl Shell {
+    fn author_panel(&self, colors: Palette, cx: &Context<Self>) -> gpui::AnyElement {
+        let mut panel = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(div().type_strong().child(text!("Git config")));
+        match &self.dialog.author_draft {
+            None => panel = panel.child(text!("Reading Git configuration…")),
+            Some(Err(error)) => panel = panel.child(text!(error.clone())),
+            Some(Ok(draft)) => {
+                panel = panel
+                    .children(
+                        [
+                            (false, "Use my global Git config"),
+                            (true, "Use a local Git config"),
+                        ]
+                        .map(|(local, label)| {
+                            crate::controls::radio(
+                                ("author-scope", local as usize),
+                                label,
+                                draft.local == local,
+                                true,
+                                colors,
+                                cx.listener(move |this, _, _, cx| {
+                                    if let Some(Ok(draft)) = &mut this.dialog.author_draft {
+                                        draft.local = local;
+                                    }
+                                    cx.notify();
+                                }),
+                            )
+                        }),
+                    )
+                    .when(!draft.local, |panel| {
+                        panel.child(text!(format!("{} <{}>", draft.global.0, draft.global.1)))
+                    })
+                    .when(draft.local, |panel| {
+                        panel.children(["Name", "Email"].into_iter().enumerate().map(
+                            |(index, label)| {
+                                crate::controls::field(label, colors).child(
+                                    crate::controls::text_input(&draft.fields[index], colors)
+                                        .aria_label(label),
+                                )
+                            },
+                        ))
+                    });
+            }
+        }
+        panel.child(text!("Local Git settings apply to all worktrees of this repository. A managed commit identity can override these values."))
+            .child(button("settings-commit-identity","Edit managed identity…",true,colors,cx.listener(|this,_,window,cx|this.open_commit_identity(window,cx))))
+            .into_any_element()
+    }
+
+    pub(super) fn author_change(&self, cx: &App) -> Option<(desktop_core::LocalAction, String)> {
+        let draft = self.dialog.author_draft.as_ref()?.as_ref().ok()?;
+        let (author, detail) = if draft.local {
+            let [name, email] = draft
+                .fields
+                .each_ref()
+                .map(|input| input.read(cx).value().trim().to_owned());
+            let person = desktop_core::IdentityPerson { name, email };
+            if !person.is_valid()
+                || draft.previous == [Some(person.name.clone()), Some(person.email.clone())]
+            {
+                return None;
+            }
+            let detail = format!(
+                "Set the local Git author for this repository and its worktrees to {} <{}>?",
+                person.name, person.email
+            );
+            (Some(person), detail)
+        } else {
+            if draft.previous.iter().all(Option::is_none) {
+                return None;
+            }
+            (
+                None,
+                format!(
+                    "Remove this repository’s local user.name and user.email? Global identity is {} <{}>.",
+                    draft.global.0, draft.global.1
+                ),
+            )
+        };
+        Some((
+            desktop_core::LocalAction::SetLocalAuthor {
+                previous: draft.previous.clone(),
+                author,
+            },
+            detail,
+        ))
     }
 }

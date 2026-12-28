@@ -837,6 +837,7 @@ fn automatic_push_uses_the_accepted_commit_and_skips_pending_tags() {
             LocalRequest {
                 expected,
                 action: LocalAction::Commit(CommitIntent {
+                    bypass_hooks: false,
                     attribution: Some(reviewed),
                     summary: summary.into(),
                     body: String::new(),
@@ -1136,6 +1137,7 @@ fn local_commit_owns_linked_worktrees_but_leaves_unrelated_repositories_availabl
         LocalRequest {
             expected,
             action: LocalAction::Commit(CommitIntent {
+                bypass_hooks: false,
                 attribution: Some(attribution),
                 summary: "One intended commit".into(),
                 body: String::new(),
