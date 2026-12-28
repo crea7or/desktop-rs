@@ -1,8 +1,8 @@
 # Desktop Native preview
 
-Desktop Native is an unofficial Rust and GPUI port of [GitHub Desktop](https://github.com/desktop/desktop). It is not made, endorsed or supported by GitHub. The port's repository is [crea7or/desktop_rs](https://github.com/crea7or/desktop_rs).
+Desktop Native is an unofficial Rust and GPUI port of [GitHub Desktop](https://github.com/desktop/desktop). It is not made, endorsed or supported by GitHub. The port's repository is [crea7or/desktop-rs](https://github.com/crea7or/desktop-rs).
 
-The Rust and GPUI preview runs beside the reference Desktop application. **File ▸ Add local repository…** accepts a local Git working tree or subfolder. The repository selector reopens saved working trees. The active repository refreshes after external changes or when the window regains focus. Changes displays Git status and file diffs. History loads more commits as you scroll and shows the selected commit's changed paths. It returns to the newest commits when HEAD changes. The branch toolbar lists refs and offers switching to eligible local branches.
+The Rust and GPUI preview runs beside the reference Desktop application. **File ▸ Add local repository…** accepts a local Git working tree or subfolder. The repository selector reopens a saved worktree from either Recent or the full list. Changes refreshes the file list on each batch of relevant filesystem events and reloads the selected diff when the batch affects that file or cannot be narrowed down. The active repository also refreshes when the window regains focus. History loads more commits as you scroll and shows the selected commit's changed paths. It returns to the newest commits when HEAD changes. In the branch toolbar, select a local branch to switch to it or select a remote-tracking branch to check it out.
 
 Install Git 2.48 or newer. The preview checks an explicit `--git` override, the planned bundled Git path under `resources/git`, and absolute PATH entries in that order. Use `open [folder]`, a positional folder or `--open <folder>` to open a repository. A second invocation forwards to the existing native profile. Relative paths resolve in the invoking directory. Use `clone [-b branch] <url or owner/name>` to populate the clone review form.
 
@@ -12,11 +12,11 @@ If a saved repository is missing, select it in Recent Repositories and choose **
 
 Use **Edit repository alias…** in the app menu to rename a saved entry. You can also drop one Git folder onto the preview. If a linked checkout disappears and the main checkout is still available, choose **Open main worktree** to open it separately.
 
-Graph draws the branches as vertical lines, newest commits at the top: where they split off and where they are merged. Select a commit to see its changed paths and diffs. Point at a line to follow it and see its branch; Git keeps no name for a deleted branch, so such a line is named from its merge message when that has one. Choose the current and default branch, local branches or all branches, or select **Hide merged branches** to follow first parents only. Shift and the wheel move wide graphs sideways. History is read in parts: the first commits show at once, **Stop** keeps what was read and **Continue** goes on from there. Reading continues while another tab is open and pauses after each 500,000 commits. The commit relations are kept in the profile's `cache/graphs` folder, so opening the graph again reads only what is new. Hold Shift while choosing Refresh to read everything again.
+Graph draws the branches as vertical lines, newest commits at the top: where they split off and where they are merged. Use the vertical scrollbar to move through the commits. Select a commit to see its changed paths and diffs. Point at a line to follow it and see its branch; Git keeps no name for a deleted branch, so such a line is named from its merge message when that has one. Choose the current and default branch, local branches or all branches, or select **Hide merged branches** to follow first parents only. Shift and the wheel move wide graphs sideways. History is read in parts: the first commits show at once, **Stop** keeps what was read and **Continue** goes on from there. Reading continues while another tab is open and pauses after each 500,000 commits. The commit relations are kept in the profile's `cache/graphs` folder, so opening the graph again reads only what is new. Hold Shift while choosing Refresh to read everything again.
 
 Changes combines path and status filters and shows when filters hide included paths. Select a path to change its inclusion, which is held in the preview. In History and branch comparisons, hold Shift to select consecutive commits across nearby pages you have visited and see their combined changed paths. The selection is limited to 500 commits. Ctrl-click on Windows or Command-click on macOS toggles individual commits. Local only reflects the last known upstream or local remote-tracking refs. If History cannot load, Changes remains available and History offers Retry.
 
-Select a file in Changes or History to review its diff. Choose **Split** or **Unified** in the diff options, Find in diff to navigate matches, and Expand context to show folded lines. Shift extends a text selection or a line-inclusion range according to the control used. Copy patch and Copy reverse patch export the selected changes for a supported regular text file. Changes and History keep separate whitespace preferences. Image diffs offer two-up, swipe, onion skin and difference views. Inspection and patch copying leave Git state and working files untouched.
+Select a file in Changes or History to review its diff. Use **Show in Explorer** in a Changes file's context menu to reveal it. The diff pane and History commit list have their own vertical scrollbars. Choose **Split** or **Unified** in the diff options, Find in diff to navigate matches, and Expand context to show folded lines. Shift extends a text selection or a line-inclusion range according to the control used. Copy patch and Copy reverse patch export the selected changes for a supported regular text file. Changes and History keep separate whitespace preferences. Image diffs offer two-up, swipe, onion skin and difference views. Inspection and patch copying leave Git state and working files untouched.
 
 ## Local writes
 
@@ -32,9 +32,11 @@ On Windows, the commit summary and description are checked with the system dicti
 
 Commit review displays when Git will sign with its configured signer. The app checks the policy again before starting the commit. Credential entry belongs to the configured signer.
 
-The repository toolbar offers **Fetch**, **Pull**, and **Push** for direct HTTPS, SSH and local bare endpoints with standard branch tracking. It shows upstream divergence and reports object transfer progress when Git supplies it. Each one checks the branch and destination, then starts at once. Only a force push asks for confirmation, which **Options ▸ Prompts** can turn off. Pull requires a clean worktree. It merges when the branches have diverged, unless `pull.rebase` or `pull.ff` in your Git configuration says otherwise. For an unpublished branch, use **Publish branch** to create its upstream.
+The repository toolbar offers **Fetch**, **Pull**, and **Push** for direct HTTPS, SSH and local bare endpoints with standard branch tracking. It shows upstream divergence and reports object transfer progress when Git supplies it. During foreground synchronization, Desktop Native dims the area below the toolbar while keeping progress visible. Each one checks the branch and destination, then starts at once. Only a force push asks for confirmation, which **Options ▸ Prompts** can turn off. Pull requires a clean worktree. It merges when the branches have diverged, unless `pull.rebase` or `pull.ff` in your Git configuration says otherwise. For an unpublished branch, use **Publish branch** to create its upstream.
 
-**Repository ▸ Repository settings… ▸ Remote** shows sanitized addresses and cached upstream state. It provides reviewed configuration edits, fetch with optional pruning and Push to a selected remote. Background fetch and Push after commit are off by default and can be enabled per registration. Open the branch picker to work with cached tracking branches and publish a local tag. Removing a remote from the client and deleting a server branch are separate actions.
+**Repository ▸ Repository settings… ▸ Remote** shows sanitized addresses and cached upstream state. It provides reviewed configuration edits, fetch with optional pruning and Push to a selected remote. Background fetch and Push after commit are off by default and can be enabled per registration. Removing a remote from the client and deleting a server branch are separate actions.
+
+**Publish tags…** on the toolbar and **Review pending tags…** in its menu show local tags from the publication queue that are still pending on the destination. For the full comparison against a particular remote, choose **Manage remotes…** and select **Review pending tags…** for that remote. This view includes older local tags missing from that remote and tags whose remote targets differ.
 
 Choose **Clone repository…** on Windows for a direct source and a new destination. You can specify a branch, choose a parent directory using the folder picker, or return to the populated form after a failed clone. Missing registrations have **Clone again**, which replaces that registration after publication and starts the replacement with fresh commit identity and synchronization preferences. Direct HTTPS clones can download LFS files and initialize top-level submodules from the same HTTPS origin before publication. The Remote settings provide explicit, repository-scoped LFS filter setup and hook repair.
 
@@ -66,7 +68,9 @@ Use **GitHub tutorial…** from the menu or the empty repository view to create 
 & $extractedExecutable --profile $profileDir --git 'C:\Program Files\Git\cmd\git.exe' --open $workingFolder
 ```
 
-## Assisted commit proposals
+## Commands
+
+The **Commands** toolbar button sits next to the sync controls. It lists saved commands and opens **Edit commands** for editing commands and connections.
 
 Use **Commands → Edit commands → Add connection** to connect an installed Codex CLI or Claude Code executable. Enter its absolute path or select it with **Choose…**, then sign in through the CLI once with `codex login` or `claude auth login`. Desktop Native reuses the CLI's saved login. Add as many named connections as you need. Choose **Use for Git suggestions** on a connection to use it for commit proposals, commit messages, and conflict suggestions. Review and apply suggestions through the usual Git dialogs.
 
@@ -81,6 +85,10 @@ Enable **Show output** to keep the command result open until you close it. For l
 For keyboard input, enable **Run in interactive terminal** on a saved local executable. Windows opens a separate terminal for the command. It displays the exit status and stays open until you close it.
 
 **Custom executable** connections send the prompt as UTF-8 on standard input and receive UTF-8 on standard output. For Git suggestions, `DESKTOP_NATIVE_RESPONSE_SCHEMA` points to a JSON Schema file, and standard output must be the JSON object that matches it. The executable is user-selected and runs under the current Windows user.
+
+## Assisted commit proposals
+
+For direct Codex CLI, Claude Code or custom executable setup, see [Commands](#commands).
 
 On Windows, open **Options → Copilot** to save a GitHub.com account or a named OpenAI-compatible HTTPS endpoint. Enter the runtime executable, choose an optional GitHub model or a required custom model, and supply the provider token. The native profile saves each provider's settings and Windows Credential Manager stores its credential. Select a saved entry to use it for later requests. Use **Refresh Copilot quota** for the selected GitHub account. **Open repository in Copilot app** hands the active worktree to an installed app. **App location** in **Options → Integrations** overrides discovery and is separate from the SDK runtime path.
 
@@ -120,6 +128,44 @@ The Windows UI Automation smoke runs against the extracted debug executable from
 ```
 
 `--exercise-simulated` opens the foundation demo used by the Windows smoke script: four in-memory repositories served through the same repository services as Git (`crates/ui/src/demo.rs`), with writes refused. `--exercise-startup-delay`, `--exercise-quit`, and `--simulate-graphics-failure` are additional fixture switches.
+
+## Windows executable size
+
+Build the standalone executable with the same Cargo profile used by the Windows package builder.
+
+```powershell
+cargo build --profile optimized -p desktop-native --locked
+```
+
+The `optimized` profile uses size optimization, fat LTO and one codegen unit. With Cargo's
+default target directory the executable is `target/optimized/desktop-native.exe`.
+
+| Windows x64 measurement | Commit | Executable | Code (`.text`) | Read-only data (`.rdata`) |
+| --- | --- | ---: | ---: | ---: |
+| `release` with cargo-bloat symbols | `3711bb660f` | 59.90 MiB | 42.02 MiB | 15.51 MiB |
+| Previous `optimized` build | `42f23bb7db` | 39.29 MiB | 26.12 MiB | 11.75 MiB |
+
+These are measurements from adjacent commits built with different profiles. The profiling run
+produced a separate 545.07 MiB PDB. The table lists executable sizes only.
+
+To reproduce the standard release crate breakdown with cargo-bloat 0.12.1 installed, run this
+from `native/`.
+
+```powershell
+cargo bloat --release --crates -p desktop-native --bin desktop-native --frozen
+```
+
+The largest contributors in that run were `desktop_ui` (9.0 MiB), the three largest GPUI crates
+`gpui`, `gpui_base` and `gpui_component` (10.8 MiB combined), `copilot_sdk` (4.4 MiB),
+the Rust standard library (3.3 MiB) and `image` (1.7 MiB). The crate report estimates code
+size. Windows linker records also showed 3.70 MiB of syntax grammar tables in read-only data
+in each executable, including 2.66 MiB for TypeScript and TSX.
+
+Further size-reduction candidates include testing the Copilot SDK's narrower `runtime`
+feature with the existing external Copilot process, making full grammar-based highlighting
+optional, and reducing the image codecs enabled by GPUI. The largest app functions in the
+release report were the shell overlay (448 KiB) and picker (222 KiB). Measure savings and check
+the affected workflows in fresh `optimized` builds.
 
 ## Controls
 

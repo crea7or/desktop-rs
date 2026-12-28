@@ -11,12 +11,11 @@ native application.
 
 > [!IMPORTANT]
 > This project is not made, endorsed or supported by GitHub. Report problems with the port in
-> [crea7or/desktop_rs](https://github.com/crea7or/desktop_rs/issues), not to the GitHub Desktop
+> [crea7or/desktop-rs](https://github.com/crea7or/desktop-rs/issues), not to the GitHub Desktop
 > project.
 
 > [!WARNING]
-> Desktop Native is an early preview (version 0.3.0). Only Windows is ported so far. macOS and
-> Linux have not been ported: the application is not built or tested there.
+> Desktop Native is an early preview for Windows. See the platform table for build and test coverage.
 
 ## Platform status
 
@@ -29,29 +28,39 @@ native application.
 
 ## What works
 
-On Windows the preview covers GitHub Desktop's main workflows:
+The Windows preview includes these features.
 
 - **Repositories:** add a local repository, create one or clone by URL; a repository list with
-  ahead/behind counts; repository settings for remotes, `.gitignore` and the commit identity.
+  ahead/behind counts and selection from either Recent or the full list; repository settings
+  for remotes, `.gitignore` and the commit identity.
 - **Changes:** changed files with filters, a diff view (unified or split, with whitespace and
   context options), image diffs, line and hunk inclusion, discarding with recovery copies,
   stashes, and the commit form with Windows spell checking, co-authors, amend and Undo.
-- **History and graph:** the commit list with branch comparison (ahead and behind), the selected
-  commit's files and diffs, multi-commit selection, and a graph of branches and merges.
+  File changes refresh the list and reload the selected diff when its file may have changed.
+- **History:** compare branches, select one or more commits, and inspect their changed files
+  and diffs.
+- **Repository Graph:** follow branch and merge history in a dedicated Graph tab. Filter which
+  branches appear, hide merged branches to follow first parents, or select a commit to inspect
+  its changes.
 - **Branches:** create, rename, delete and switch branches; merge, squash and rebase; fetch,
-  pull, push and publish. Cancel an in-progress sync from the toolbar.
-- **GitHub:** device sign-in, pull requests with checks, publishing a repository and opening a
-  pull request in the browser. Sign-in needs a separately registered OAuth application, and
-  GitHub Enterprise Server is enabled through an environment variable; see
-  [`native/README.md`](native/README.md#github-pull-requests).
-- **Assisted commits:** configure GitHub Copilot or an OpenAI-compatible provider to propose
-  commits, suggest commit messages and review suggested conflict resolutions. See
+  pull, push and publish. Select a remote-tracking branch to check it out. During foreground
+  sync, the app dims the view below the toolbar and shows progress on the toolbar.
+- **Tags:** the toolbar offers to publish queued local tags. **Manage remotes…** shows the full
+  tag comparison for a selected remote.
+- **GitHub:** device sign-in for GitHub.com and GitHub Enterprise Server, pull requests with
+  checks, publishing a repository and opening a pull request in the browser. Sign-in needs
+  a separately registered OAuth application. See [account setup](native/README.md#github-pull-requests).
+- **Custom commands:** save AI prompts and local executables with arguments. Insert the worktree path
+  with `{{repo_path}}` or a selected file with `{{selected_path}}`. Local commands can show a
+  persistent result window or run in an interactive terminal. See [command setup](native/README.md#commands).
+- **Assisted Git workflows:** use existing Codex CLI or Claude Code logins directly, a custom
+  executable, or the Copilot integration with GitHub Copilot or a compatible provider. Review
+  commit proposals, suggested messages and conflict resolutions in the app. See
   [provider setup and workflows](native/README.md#assisted-commit-proposals).
 - **Options:** Desktop's Accounts, Integrations, Copilot, Git, Appearance (light, dark, system
   and high-contrast themes), Notifications, Prompts, Advanced and Accessibility pages.
 
-Not yet ported: Enterprise sign-in from the welcome screen and Options, the Fork behavior
-settings, release notes and automatic updates, and the macOS and Linux applications.
+Fork behavior settings, release notes and automatic updates remain outside the preview.
 
 ## Build from source
 
@@ -62,15 +71,16 @@ Build the preview on Windows with PowerShell 7:
    The release build uses the SDK's `fxc.exe` for shader compilation.
    Rustup installs the pinned Rust toolchain from
    [`native/rust-toolchain.toml`](native/rust-toolchain.toml).
-2. Build and package it from the `native` folder:
+2. Build the standalone executable using the `optimized` profile.
 
    ```powershell
    cd native
-   cargo build --release -p desktop-native --locked
-   ./packaging/windows/package-preview.ps1 -Executable target/release/desktop-native.exe -Destination $env:TEMP\desktop-native-preview.zip
+   cargo build --profile optimized -p desktop-native --locked
    ```
 
-3. Extract the ZIP and run `desktop-native.exe` from the extracted folder.
+3. Run `target/optimized/desktop-native.exe` when using Cargo's default target directory.
+   If `CARGO_TARGET_DIR` is set, look for `optimized/desktop-native.exe` there.
+   See the [build size measurements](native/README.md#windows-executable-size).
 
 [`native/README.md`](native/README.md) covers the full feature guide, command-line options,
 tests and the checks to run before a change. The
@@ -88,7 +98,7 @@ bundled Git, the per-user install script, and importing a GitHub Desktop profile
 ## Contributing
 
 Open issues and pull requests in
-[crea7or/desktop_rs](https://github.com/crea7or/desktop_rs). The
+[crea7or/desktop-rs](https://github.com/crea7or/desktop-rs). The
 [contributing guide](.github/CONTRIBUTING.md) covers what to include and the checks to run, and
 the [security policy](SECURITY.md) says how to report a vulnerability.
 

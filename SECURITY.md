@@ -7,7 +7,7 @@ make or support it, and its bug bounty program does not cover it.
 
 Do not describe a vulnerability in a public issue, discussion or pull request.
 
-Use [**Report a vulnerability**](https://github.com/crea7or/desktop_rs/security/advisories/new) on
+Use [**Report a vulnerability**](https://github.com/crea7or/desktop-rs/security/advisories/new) on
 the repository's Security tab. If that is not available, open an issue that only says you have a
 security report, without any details, and wait for a private way to send it.
 
