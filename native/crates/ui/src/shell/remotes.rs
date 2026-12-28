@@ -112,6 +112,12 @@ pub(super) enum RemoteEditor {
     Rename(String),
 }
 
+pub(super) struct PendingTagReview {
+    remote: String,
+    tags: Vec<desktop_core::PendingTag>,
+    queued_only: bool,
+}
+
 impl Shell {
     fn pending_local_tag_count(&self) -> usize {
         self.active
@@ -140,6 +146,8 @@ impl Shell {
         }
     }
 
+    /// A named remote comes from Manage remotes and reviews every differing tag.
+    /// The toolbar resolves its destination and reviews only the local queue.
     fn open_pending_tags(
         &mut self,
         remote: Option<String>,
@@ -151,6 +159,7 @@ impl Shell {
         };
         let access = &self.services.repositories;
         let service = access.service.clone();
+        let queued_only = remote.is_none();
         let queued = self
             .settings
             .pending_local_tags
@@ -190,7 +199,15 @@ impl Shell {
                                 || remote_pending.iter().any(|item| item.tag.name == name)
                         }, window, cx);
                     }
-                    shell.dialog.pending_tags = Some(result.map_err(String::from));
+                    shell.dialog.pending_tags = Some(result.map(|(remote, mut tags)| {
+                        if queued_only {
+                            tags.retain(|pending| {
+                                queued.as_ref().and_then(|queued| queued.get(&pending.tag.name))
+                                    .is_some_and(|object| object == pending.tag.object.as_str())
+                            });
+                        }
+                        PendingTagReview { remote, tags, queued_only }
+                    }).map_err(String::from));
                     shell.dialog.remote_task.take();
                     cx.notify();
                 }
@@ -212,9 +229,17 @@ impl Shell {
         };
         match result {
             Err(message) => panel.child(text!(message.clone())).into_any_element(),
-            Ok((remote, tags)) => panel
+            Ok(PendingTagReview {
+                remote,
+                tags,
+                queued_only,
+            }) => panel
                 .when(tags.is_empty(), |panel| {
-                    panel.child(text!("All local tags match this destination."))
+                    panel.child(text!(if *queued_only {
+                        "No queued tags need publishing to this destination."
+                    } else {
+                        "All local tags match this destination."
+                    }))
                 })
                 .children(tags.iter().enumerate().map(|(index, pending)| {
                     let name = pending.tag.name.trim_start_matches("refs/tags/");
